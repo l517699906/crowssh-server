@@ -20,12 +20,18 @@ final class TerminalWorkingDirectoryTracker {
     private static final byte[] OSC_7_FILE_PREFIX = "7;file://".getBytes(StandardCharsets.US_ASCII);
     private static final String CROWSSH_OSC_HOST = "crowssh";
 
+    private final String requiredHost;
     private final Consumer<String> workingDirectoryConsumer;
     private final ByteArrayOutputStream oscPayload = new ByteArrayOutputStream(256);
 
     private State state = State.TEXT;
 
     TerminalWorkingDirectoryTracker(Consumer<String> workingDirectoryConsumer) {
+        this(null, workingDirectoryConsumer);
+    }
+
+    TerminalWorkingDirectoryTracker(String requiredHost, Consumer<String> workingDirectoryConsumer) {
+        this.requiredHost = requiredHost;
         this.workingDirectoryConsumer = workingDirectoryConsumer;
     }
 
@@ -137,8 +143,11 @@ final class TerminalWorkingDirectoryTracker {
         }
 
         String host = value.substring(hostStart, pathStart);
+        if (requiredHost != null && !requiredHost.equals(host)) {
+            return null;
+        }
         String path = value.substring(pathStart);
-        if (!CROWSSH_OSC_HOST.equals(host)) {
+        if (!CROWSSH_OSC_HOST.equals(host) && (requiredHost == null || !requiredHost.equals(host))) {
             path = decodePercentEscapes(path);
         }
         return isValidWorkingDirectory(path) ? path : null;

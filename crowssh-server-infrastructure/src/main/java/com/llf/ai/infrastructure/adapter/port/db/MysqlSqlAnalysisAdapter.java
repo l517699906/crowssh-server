@@ -7,6 +7,7 @@ import com.alibaba.druid.sql.ast.SQLObject;
 import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.expr.*;
 import com.alibaba.druid.sql.ast.statement.*;
+import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlExplainStatement;
 import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlKillStatement;
 import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlSelectQueryBlock;
 import com.alibaba.druid.sql.dialect.mysql.visitor.MySqlASTVisitorAdapter;
@@ -18,6 +19,7 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 
 /** MySQL AST 分析；解析失败和未经验证的节点均拒绝，不回退到词法放行。 */
@@ -28,7 +30,17 @@ public class MysqlSqlAnalysisAdapter implements ISqlAnalysisPort {
             "SQLCharExpr", "SQLNCharExpr", "SQLNullExpr", "SQLBooleanExpr", "SQLHexExpr",
             "SQLBinaryOpExpr", "SQLUnaryExpr", "SQLBetweenExpr", "SQLInListExpr",
             "SQLCaseExpr", "Item", "SQLSelectItem", "SQLMethodInvokeExpr", "SQLAggregateExpr", "SQLCastExpr",
-            "SQLAllColumnExpr", "SQLQueryExpr", "SQLInSubQueryExpr", "SQLExistsExpr");
+            "SQLAllColumnExpr", "SQLQueryExpr", "SQLInSubQueryExpr", "SQLExistsExpr",
+            "SQLIntervalExpr", "SQLCurrentTimeExpr", "SQLTimestampExpr", "SQLDateExpr", "SQLTimeExpr",
+            "SQLNotExpr", "SQLListExpr", "SQLBinaryExpr", "SQLDecimalExpr", "SQLBigIntExpr",
+            "SQLSmallIntExpr", "SQLTinyIntExpr", "SQLFloatExpr", "SQLDoubleExpr");
+    private static final Set<String> INTROSPECTION_STATEMENTS = Set.of(
+            "SQLShowDatabasesStatement", "SQLShowTablesStatement", "SQLShowColumnsStatement",
+            "SQLDescribeStatement", "SQLShowCreateTableStatement", "SQLShowCreateViewStatement",
+            "SQLShowIndexesStatement", "MySqlShowTableStatusStatement", "SQLShowVariantsStatement",
+            "MySqlShowStatusStatement", "SQLShowStatusStatement", "MySqlShowProcessListStatement",
+            "SQLShowProcessListStatement", "MySqlShowWarningsStatement", "MySqlShowEnginesStatement",
+            "MySqlShowCharacterSetStatement", "MySqlShowCollationStatement", "MySqlExplainStatement");
     private static final Set<String> STATEMENTS = Set.of(
             "SQLSelectStatement", "MySqlInsertStatement", "MySqlUpdateStatement",
             "MySqlDeleteStatement", "SQLReplaceStatement", "MySqlCreateTableStatement",
@@ -36,7 +48,13 @@ public class MysqlSqlAnalysisAdapter implements ISqlAnalysisPort {
             "SQLDropIndexStatement", "SQLTruncateStatement", "SQLCreateDatabaseStatement",
             "SQLDropDatabaseStatement", "MySqlKillStatement", "SQLUseStatement",
             "SQLSetStatement", "SQLStartTransactionStatement", "SQLBeginStatement",
-            "SQLCommitStatement", "SQLRollbackStatement");
+            "SQLCommitStatement", "SQLRollbackStatement",
+            "SQLShowDatabasesStatement", "SQLShowTablesStatement", "SQLShowColumnsStatement",
+            "SQLDescribeStatement", "SQLShowCreateTableStatement", "SQLShowCreateViewStatement",
+            "SQLShowIndexesStatement", "MySqlShowTableStatusStatement", "SQLShowVariantsStatement",
+            "MySqlShowStatusStatement", "SQLShowStatusStatement", "MySqlShowProcessListStatement",
+            "SQLShowProcessListStatement", "MySqlShowWarningsStatement", "MySqlShowEnginesStatement",
+            "MySqlShowCharacterSetStatement", "MySqlShowCollationStatement", "MySqlExplainStatement");
 
     @Override
     public Analysis analyze(String sql) {
@@ -74,11 +92,12 @@ public class MysqlSqlAnalysisAdapter implements ISqlAnalysisPort {
                 String[] parts = SQLUtils.normalize(table.getName()).split("\\.", -1);
                 String db = parts.length == 2 ? parts[0] : null;
                 String name = parts[parts.length - 1];
-                if (references.stream().noneMatch(ref -> name.equals(ref.table()))) {
+                if (references.stream().noneMatch(ref -> Objects.equals(db, ref.database()) && name.equals(ref.table()))) {
                     references.add(new ObjectReference(db, name, "*"));
                 }
             }
             boolean writes = kind == SqlStatementKind.DML || kind == SqlStatementKind.DDL;
+            boolean consoleIntrospection = INTROSPECTION_STATEMENTS.contains(statement.getClass().getSimpleName());
             List<String> reasons = new ArrayList<>();
             if (inspection.unsupported) reasons.add("存在未经验证的 AST 节点或会话副作用");
             if (inspection.fileAccess) reasons.add("禁止文件读写及 SELECT INTO");
@@ -87,7 +106,7 @@ public class MysqlSqlAnalysisAdapter implements ISqlAnalysisPort {
                     false, false, inspection.wildcard, inspection.selectCount > 1 || (writes && inspection.selectCount > 0),
                     inspection.locking, inspection.fileAccess, inspection.dynamic,
                     inspection.unsupported, writes && inspection.unqualifiedTable, reasons,
-                    unboundedWrite(statement), destructive(statement));
+                    unboundedWrite(statement), destructive(statement), consoleIntrospection);
         } catch (RuntimeException | StackOverflowError e) {
             // 解析器异常可含 SQL 原文，不进入日志或返回值。
             return rejected(sql, false, false, "SQL 无法完整解析或超出解析复杂度限制");
@@ -95,8 +114,17 @@ public class MysqlSqlAnalysisAdapter implements ISqlAnalysisPort {
     }
 
     private SqlStatementKind classify(SQLStatement statement) {
-        if (!STATEMENTS.contains(statement.getClass().getSimpleName())) return SqlStatementKind.UNKNOWN;
-        if (statement instanceof SQLSelectStatement) return SqlStatementKind.QUERY;
+        String simpleName = statement.getClass().getSimpleName();
+        if (!STATEMENTS.contains(simpleName)) return SqlStatementKind.UNKNOWN;
+        if (statement instanceof MySqlExplainStatement explain) {
+            if ("ANALYZE".equalsIgnoreCase(explain.getType())) return SqlStatementKind.UNKNOWN;
+            SQLStatement target = explain.getStatement();
+            return (target == null || target instanceof SQLSelectStatement)
+                    ? SqlStatementKind.QUERY : SqlStatementKind.UNKNOWN;
+        }
+        if (statement instanceof SQLSelectStatement || INTROSPECTION_STATEMENTS.contains(simpleName)) {
+            return SqlStatementKind.QUERY;
+        }
         if (statement instanceof SQLInsertStatement || statement instanceof SQLUpdateStatement
                 || statement instanceof SQLDeleteStatement || statement instanceof SQLReplaceStatement) return SqlStatementKind.DML;
         if (statement instanceof SQLUseStatement || statement instanceof SQLSetStatement) return SqlStatementKind.SESSION;
@@ -215,7 +243,9 @@ public class MysqlSqlAnalysisAdapter implements ISqlAnalysisPort {
             String name = node.getClass().getSimpleName();
             boolean setTarget = root instanceof SQLSetStatement && node.getParent() instanceof SQLAssignItem assignment
                     && assignment.getTarget() == node;
-            if (node instanceof SQLStatement && node != root) unsupported = true;
+            boolean explainSelect = root instanceof MySqlExplainStatement explain && node == explain.getStatement()
+                    && node instanceof SQLSelectStatement;
+            if (node instanceof SQLStatement && node != root && !explainSelect) unsupported = true;
             if (node instanceof com.alibaba.druid.sql.ast.SQLExpr
                     && !EXPRESSIONS.contains(name)
                     && !(node instanceof SQLAssignItem && root instanceof SQLSetStatement) && !setTarget) unsupported = true;

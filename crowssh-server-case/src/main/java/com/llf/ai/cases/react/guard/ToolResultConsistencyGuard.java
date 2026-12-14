@@ -77,7 +77,10 @@ public class ToolResultConsistencyGuard {
 
     private boolean contradictsToolFacts(String modelText, List<ResultView> results) {
         String normalized = modelText.toLowerCase(Locale.ROOT);
-        if (containsAny(normalized, TOOL_UNAVAILABLE_PHRASES)) {
+        boolean anyExecuted = results.stream().anyMatch(result ->
+                !"denied".equalsIgnoreCase(result.status())
+                        && !"cancelled".equalsIgnoreCase(result.status()));
+        if (anyExecuted && containsAny(normalized, TOOL_UNAVAILABLE_PHRASES)) {
             return true;
         }
         boolean successfulCommand = results.stream().anyMatch(result ->
@@ -109,12 +112,23 @@ public class ToolResultConsistencyGuard {
 
     private List<ResultView> deduplicate(List<ResultView> results) {
         Map<String, ResultView> unique = new LinkedHashMap<>();
+        int index = 0;
         for (ResultView result : results) {
             String display = displayContent(result.content());
-            String key = result.status().toLowerCase(Locale.ROOT) + '\n' + display;
-            ResultView existing = unique.get(key);
-            if (existing == null || (isExecuteCommand(existing.name()) && !isExecuteCommand(result.name()))) {
+            String key = (isExecuteCommand(result.name()) ? "exec" : "tool:" + result.name().toLowerCase(Locale.ROOT) + ":" + (index++))
+                    + '\n' + result.status().toLowerCase(Locale.ROOT) + '\n' + display;
+            if (!isExecuteCommand(result.name())) {
+                String execMatchKey = "exec\n" + result.status().toLowerCase(Locale.ROOT) + '\n' + display;
+                unique.remove(execMatchKey);
                 unique.put(key, result);
+            } else {
+                String nonExecPrefix = result.status().toLowerCase(Locale.ROOT) + '\n' + display;
+                boolean alreadyCoveredByInspection = unique.values().stream()
+                        .anyMatch(existing -> !isExecuteCommand(existing.name())
+                                && (existing.status().toLowerCase(Locale.ROOT) + '\n' + displayContent(existing.content())).equals(nonExecPrefix));
+                if (!alreadyCoveredByInspection) {
+                    unique.putIfAbsent(key, result);
+                }
             }
         }
         return List.copyOf(unique.values());
@@ -137,6 +151,9 @@ public class ToolResultConsistencyGuard {
                         continue;
                     }
                     if (value.isTextual()) {
+                        if (value.asText().isBlank()) {
+                            continue;
+                        }
                         return value.asText();
                     }
                     return objectMapper.writeValueAsString(value);

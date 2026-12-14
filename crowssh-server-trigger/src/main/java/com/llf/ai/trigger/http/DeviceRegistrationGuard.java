@@ -76,7 +76,10 @@ public class DeviceRegistrationGuard {
 
         String address = normalizeAddress(remoteAddress);
         long now = clock.millis();
-        cleanupExpired(now);
+        cleanupExpired(now, false);
+        if (!counters.containsKey(address) && counters.size() >= MAX_TRACKED_ADDRESSES) {
+            cleanupExpired(now, true);
+        }
         if (!counters.containsKey(address) && counters.size() >= MAX_TRACKED_ADDRESSES) {
             throw new DeviceRegistrationRejectedException(
                     ResponseCode.DEVICE_REGISTRATION_RATE_LIMITED,
@@ -114,8 +117,8 @@ public class DeviceRegistrationGuard {
         }
     }
 
-    private void cleanupExpired(long now) {
-        if ((attempts.get() & 0xFF) != 0) {
+    private void cleanupExpired(long now, boolean force) {
+        if (!force && (attempts.get() & 0xFF) != 0) {
             return;
         }
         counters.entrySet().removeIf(entry -> now - entry.getValue().startedAt() >= windowMillis);

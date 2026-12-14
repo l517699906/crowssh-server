@@ -7,6 +7,7 @@ import com.llf.ai.api.dto.SftpPermissionRequestDTO;
 import com.llf.ai.api.dto.SftpTextContentDTO;
 import com.llf.ai.api.dto.SftpTextSaveRequestDTO;
 import com.llf.ai.api.response.Response;
+import com.llf.ai.domain.ssh.adapter.port.ISftpSessionPort;
 import com.llf.ai.domain.ssh.adapter.port.SftpFileEntity;
 import com.llf.ai.domain.ssh.service.ISftpService;
 import com.llf.ai.domain.ssh.service.sftp.SftpTextContentEntity;
@@ -54,12 +55,12 @@ public class SftpController {
                                                Principal principal) {
         String ownerId = principal.getName();
         try {
-            String resolvedPath = sftpService.resolvePath(ownerId, connectionId, path);
-            List<SftpFileDTO> files = sftpService.list(ownerId, connectionId, resolvedPath).stream()
+            ISftpSessionPort.SftpListResult listed = sftpService.listDirectory(ownerId, connectionId, path);
+            List<SftpFileDTO> files = listed.files().stream()
                     .map(this::toDTO)
                     .toList();
             return success(SftpListResponseDTO.builder()
-                    .path(resolvedPath)
+                    .path(listed.resolvedPath())
                     .files(files)
                     .build());
         } catch (IllegalArgumentException | IllegalStateException e) {
@@ -88,24 +89,30 @@ public class SftpController {
     }
 
     @GetMapping("/download")
-    public ResponseEntity<StreamingResponseBody> download(
+    public ResponseEntity<?> download(
             @RequestParam("connectionId") String connectionId,
             @RequestParam("path") String path,
             Principal principal) {
         String ownerId = principal.getName();
-        long size = sftpService.fileSize(ownerId, connectionId, path);
-        String fileName = fileName(path);
-        StreamingResponseBody body = outputStream ->
-                sftpService.download(ownerId, connectionId, path, outputStream);
+        try {
+            long size = sftpService.fileSize(ownerId, connectionId, path);
+            String fileName = fileName(path);
+            StreamingResponseBody body = outputStream ->
+                    sftpService.download(ownerId, connectionId, path, outputStream);
 
-        return ResponseEntity.ok()
-                .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .contentLength(size)
-                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
-                        .filename(fileName, StandardCharsets.UTF_8)
-                        .build()
-                        .toString())
-                .body(body);
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                    .contentLength(size)
+                    .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                            .filename(fileName, StandardCharsets.UTF_8)
+                            .build()
+                            .toString())
+                    .body(body);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            log.warn("SFTP 下载失败 connectionId={} path={} error={}",
+                    connectionId, path, e.getMessage());
+            return ResponseEntity.badRequest().body(failure(e.getMessage()));
+        }
     }
 
     @PostMapping(value = "/rename", consumes = MediaType.APPLICATION_JSON_VALUE)

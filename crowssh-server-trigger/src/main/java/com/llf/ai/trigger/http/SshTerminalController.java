@@ -8,7 +8,7 @@ import com.llf.ai.types.enums.ResponseCode;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.*;
 
-import javax.annotation.Resource;
+import jakarta.annotation.Resource;
 import java.security.Principal;
 
 /**
@@ -65,34 +65,19 @@ public class SshTerminalController {
             log.error("打开终端会话失败", e);
             return Response.<TerminalOpenResponseDTO>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("打开终端失败: " + e.getMessage())
+                    .info("打开终端失败，请检查连接状态后重试")
                     .build();
         }
     }
 
     /**
      * 等待并收集 Shell 初始输出（Last login + MOTD + prompt）
-     * openTerminal 已等首数据+200ms，这里只需 drain 缓冲区
+     * openTerminal 已等首数据，这里仅直接读取缓冲区，避免额外固定休眠增加首屏延迟。
      * 不做换行符转换，xterm.js 自己处理 \r 和 \n
      */
     private String waitForInitialOutput(String ownerId, String sessionId, long timeoutMs) {
-        // drain 缓冲区：openTerminal 已等待首数据+200ms，MOTD 应该已完整
         String output = sshTerminalDomainService.readTerminal(ownerId, sessionId);
-        if (output == null || output.isEmpty()) {
-            return "";
-        }
-
-        // 额外 drain 一次，确保残余数据也拿到
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException ignored) {
-        }
-        String more = sshTerminalDomainService.readTerminal(ownerId, sessionId);
-        if (more != null && !more.isEmpty()) {
-            output += more;
-        }
-
-        return output;
+        return output != null ? output : "";
     }
 
     @RequestMapping(value = "exec", method = RequestMethod.POST)
@@ -123,7 +108,7 @@ public class SshTerminalController {
             log.error("执行命令失败 sessionId={}", requestDTO.getSessionId(), e);
             return Response.<TerminalExecResponseDTO>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("执行命令失败: " + e.getMessage())
+                    .info("执行命令失败，请稍后重试")
                     .build();
         }
     }
@@ -150,7 +135,7 @@ public class SshTerminalController {
             log.error("写入终端失败 sessionId={}", requestDTO.getSessionId(), e);
             return Response.<Void>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("写入终端失败: " + e.getMessage())
+                    .info("写入终端失败，请检查会话状态")
                     .build();
         }
     }
@@ -180,7 +165,7 @@ public class SshTerminalController {
             log.error("读取终端失败 sessionId={}", sessionId, e);
             return Response.<TerminalReadResponseDTO>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("读取终端失败: " + e.getMessage())
+                    .info("读取终端失败，请检查会话状态")
                     .build();
         }
     }
@@ -191,19 +176,34 @@ public class SshTerminalController {
             Principal principal
     ) {
         try {
+            if (requestDTO == null || requestDTO.getCols() == null || requestDTO.getRows() == null) {
+                throw new IllegalArgumentException("终端尺寸不能为空");
+            }
+            int cols = requestDTO.getCols();
+            int rows = requestDTO.getRows();
+            if (cols < 1 || cols > 1000 || rows < 1 || rows > 500) {
+                throw new IllegalArgumentException("终端尺寸超出允许范围");
+            }
             sshTerminalDomainService.resizeTerminal(
-                    principal.getName(), requestDTO.getSessionId(),
-                    requestDTO.getCols(), requestDTO.getRows());
+                    principal.getName(), requestDTO.getSessionId(), cols, rows);
 
             return Response.<Void>builder()
                     .code(ResponseCode.SUCCESS.getCode())
                     .info(ResponseCode.SUCCESS.getInfo())
                     .build();
+        } catch (IllegalArgumentException e) {
+            log.warn("调整终端大小参数错误 sessionId={} error={}",
+                    requestDTO == null ? null : requestDTO.getSessionId(), e.getMessage());
+            return Response.<Void>builder()
+                    .code(ResponseCode.ILLEGAL_PARAMETER.getCode())
+                    .info(e.getMessage())
+                    .build();
         } catch (Exception e) {
-            log.error("调整终端大小失败 sessionId={}", requestDTO.getSessionId(), e);
+            log.error("调整终端大小失败 sessionId={}",
+                    requestDTO == null ? null : requestDTO.getSessionId(), e);
             return Response.<Void>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("调整终端大小失败: " + e.getMessage())
+                    .info("调整终端大小失败，请检查会话状态")
                     .build();
         }
     }
@@ -219,11 +219,16 @@ public class SshTerminalController {
                     .code(ResponseCode.SUCCESS.getCode())
                     .info(ResponseCode.SUCCESS.getInfo())
                     .build();
+        } catch (IllegalArgumentException e) {
+            return Response.<Void>builder()
+                    .code(ResponseCode.ILLEGAL_PARAMETER.getCode())
+                    .info(e.getMessage())
+                    .build();
         } catch (Exception e) {
             log.error("关闭终端会话失败 sessionId={}", sessionId, e);
             return Response.<Void>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("关闭终端会话失败: " + e.getMessage())
+                    .info("关闭终端会话失败，请稍后重试")
                     .build();
         }
     }

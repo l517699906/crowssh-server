@@ -9,6 +9,7 @@ import jakarta.annotation.Resource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 终端状态上下文提供者（order=10，最先执行）
@@ -41,6 +42,16 @@ import java.util.Map;
  */
 @Component
 public class TerminalStateProvider implements ContextProvider {
+
+    public static final String COMBINED_PROBE_COMMAND =
+            "printf '%s\\n%s\\n%s\\n' \"$(uname -srm)\" \"$(whoami)\" \"$(pwd)\"";
+    private static final long CACHE_TTL_MILLIS = 60_000L;
+    private static final int MAX_CACHE_ENTRIES = 1_000;
+
+    private record CachedState(String osInfo, String currentUser, String currentDirectory, long expiresAtMillis) {
+    }
+
+    private final Map<String, CachedState> cache = new ConcurrentHashMap<>();
 
     @Resource
     private ISshTerminalService sshTerminalService;
@@ -94,14 +105,42 @@ public class TerminalStateProvider implements ContextProvider {
             return result;
         }
 
-        String osInfo = safeExec(ownerId, terminalSessionId, "uname -srm");
-        String user = safeExec(ownerId, terminalSessionId, "whoami");
-        String pwd = safeExec(ownerId, terminalSessionId, "pwd");
+        long now = System.currentTimeMillis();
+        String cacheKey = ownerId + ":" + terminalSessionId;
+        CachedState cached = cache.get(cacheKey);
+        if (cached != null && cached.expiresAtMillis() > now) {
+            result.put("osInfo", cached.osInfo());
+            result.put("currentUser", cached.currentUser());
+            result.put("currentDirectory", cached.currentDirectory());
+            return result;
+        }
+
+        String raw = safeExec(ownerId, terminalSessionId, COMBINED_PROBE_COMMAND);
+        String osInfo = "";
+        String user = "";
+        String pwd = "";
+        if (!raw.isEmpty()) {
+            String[] lines = raw.split("\\R", -1);
+            osInfo = lines.length > 0 ? lines[0].trim() : "";
+            user = lines.length > 1 ? lines[1].trim() : "";
+            pwd = lines.length > 2 ? lines[2].trim() : "";
+        }
+
+        if (cache.size() >= MAX_CACHE_ENTRIES) {
+            cache.entrySet().removeIf(entry -> entry.getValue().expiresAtMillis() <= now);
+        }
+        cache.put(cacheKey, new CachedState(osInfo, user, pwd, now + CACHE_TTL_MILLIS));
 
         result.put("osInfo", osInfo);
         result.put("currentUser", user);
         result.put("currentDirectory", pwd);
         return result;
+    }
+
+    public void evict(String ownerId, String terminalSessionId) {
+        if (ownerId != null && terminalSessionId != null) {
+            cache.remove(ownerId + ":" + terminalSessionId);
+        }
     }
 
     private String safeExec(String ownerId, String terminalSessionId, String cmd) {

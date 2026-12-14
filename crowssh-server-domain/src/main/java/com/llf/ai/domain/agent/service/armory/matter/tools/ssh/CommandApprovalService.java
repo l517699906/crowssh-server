@@ -18,6 +18,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * AI SSH 命令的一次性审批状态机。
@@ -27,16 +29,28 @@ public class CommandApprovalService {
 
     private static final Logger AUDIT = LoggerFactory.getLogger("CROWSSH_SECURITY_AUDIT");
     private static final int MAX_PENDING_APPROVALS = 1_000;
+    private static final long DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300L;
 
     private final Map<String, PendingApproval> approvals = new ConcurrentHashMap<>();
     private final com.llf.ai.domain.db.service.session.DbApprovalRegistry dbApprovals;
+    private final long approvalTimeoutSeconds;
 
     public CommandApprovalService() {
-        this(new com.llf.ai.domain.db.config.DbSessionGovernanceProperties());
+        this(new com.llf.ai.domain.db.config.DbSessionGovernanceProperties(), DEFAULT_APPROVAL_TIMEOUT_SECONDS);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public CommandApprovalService(com.llf.ai.domain.db.config.DbSessionGovernanceProperties properties) {
+        this(properties, DEFAULT_APPROVAL_TIMEOUT_SECONDS);
+    }
+
+    public CommandApprovalService(
+            com.llf.ai.domain.db.config.DbSessionGovernanceProperties properties,
+            long approvalTimeoutSeconds) {
+        if (approvalTimeoutSeconds <= 0) {
+            throw new IllegalArgumentException("approvalTimeoutSeconds 必须大于 0");
+        }
+        this.approvalTimeoutSeconds = approvalTimeoutSeconds;
         dbApprovals = new com.llf.ai.domain.db.service.session.DbApprovalRegistry(java.time.Clock.systemUTC(),
                 properties.getApproval().getMaxPendingPerOwner(), MAX_PENDING_APPROVALS);
     }
@@ -85,7 +99,12 @@ public class CommandApprovalService {
     public Decision awaitDecision(ApprovalTicket ticket) {
         PendingApproval pending = requirePending(ticket.approvalId());
         try {
-            return pending.decision().get();
+            return pending.decision().get(approvalTimeoutSeconds, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            if (pending.decision().complete(Decision.CANCELLED)) {
+                audit("decision", pending, Decision.CANCELLED, "timeout", null, null);
+            }
+            return pending.decision().getNow(Decision.CANCELLED);
         } catch (InterruptedException e) {
             pending.decision().complete(Decision.CANCELLED);
             audit("decision", pending, Decision.CANCELLED, null, null, null);

@@ -15,7 +15,13 @@ public final class ModelHttpTransport implements AutoCloseable {
             var client = org.apache.hc.client5.http.impl.async.HttpAsyncClients.custom()
                     .disableAutomaticRetries().disableRedirectHandling()
                     .disableCookieManagement().disableAuthCaching()
+                    .setDefaultRequestConfig(org.apache.hc.client5.http.config.RequestConfig.custom()
+                            .setConnectTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(10))
+                            .setConnectionRequestTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(10))
+                            .setResponseTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(120))
+                            .build())
                     .setIOReactorConfig(org.apache.hc.core5.reactor.IOReactorConfig.custom()
+                            .setSoTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(120))
                             .setIoThreadCount(2).build())
                     .build();
             connector = new HttpComponentsClientHttpConnector(client);

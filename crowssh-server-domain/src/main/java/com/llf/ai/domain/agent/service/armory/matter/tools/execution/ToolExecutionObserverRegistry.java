@@ -26,7 +26,11 @@ public final class ToolExecutionObserverRegistry {
     public static void registerDbApprovalObserver(String agentSessionId, Observer observer) {
         register(agentSessionId, observer);
         if (agentSessionId != null && !agentSessionId.isBlank() && observer != null) {
-            DB_APPROVAL_OBSERVERS.computeIfAbsent(agentSessionId, ignored -> new CopyOnWriteArraySet<>()).add(observer);
+            DB_APPROVAL_OBSERVERS.compute(agentSessionId, (key, set) -> {
+                CopyOnWriteArraySet<Observer> target = set != null ? set : new CopyOnWriteArraySet<>();
+                target.add(observer);
+                return target;
+            });
         }
     }
 
@@ -40,40 +44,41 @@ public final class ToolExecutionObserverRegistry {
 
     public static void register(String agentSessionId, Observer observer) {
         if (agentSessionId != null && !agentSessionId.isBlank() && observer != null) {
-            OBSERVERS.computeIfAbsent(agentSessionId, ignored -> new CopyOnWriteArraySet<>())
-                    .add(observer);
+            OBSERVERS.compute(agentSessionId, (key, set) -> {
+                CopyOnWriteArraySet<Observer> target = set != null ? set : new CopyOnWriteArraySet<>();
+                target.add(observer);
+                return target;
+            });
         }
     }
 
     public static void registerApprovalObserver(String agentSessionId, Observer observer) {
         register(agentSessionId, observer);
         if (agentSessionId != null && !agentSessionId.isBlank() && observer != null) {
-            APPROVAL_OBSERVERS
-                    .computeIfAbsent(agentSessionId, ignored -> new CopyOnWriteArraySet<>())
-                    .add(observer);
+            APPROVAL_OBSERVERS.compute(agentSessionId, (key, set) -> {
+                CopyOnWriteArraySet<Observer> target = set != null ? set : new CopyOnWriteArraySet<>();
+                target.add(observer);
+                return target;
+            });
         }
     }
 
     public static void unregister(String agentSessionId, Observer observer) {
         if (agentSessionId != null && !agentSessionId.isBlank() && observer != null) {
-            var dbObservers = DB_APPROVAL_OBSERVERS.get(agentSessionId);
-            if (dbObservers != null) {
-                dbObservers.remove(observer);
-                if (dbObservers.isEmpty()) DB_APPROVAL_OBSERVERS.remove(agentSessionId, dbObservers);
-            }
-            CopyOnWriteArraySet<Observer> observers = OBSERVERS.get(agentSessionId);
-            if (observers != null) {
-                observers.remove(observer);
-                if (observers.isEmpty()) OBSERVERS.remove(agentSessionId, observers);
-            }
-            CopyOnWriteArraySet<Observer> approvalObservers = APPROVAL_OBSERVERS.get(agentSessionId);
-            if (approvalObservers != null) {
-                approvalObservers.remove(observer);
-                if (approvalObservers.isEmpty()) {
-                    APPROVAL_OBSERVERS.remove(agentSessionId, approvalObservers);
-                }
-            }
+            removeObserver(DB_APPROVAL_OBSERVERS, agentSessionId, observer);
+            removeObserver(OBSERVERS, agentSessionId, observer);
+            removeObserver(APPROVAL_OBSERVERS, agentSessionId, observer);
         }
+    }
+
+    private static void removeObserver(
+            Map<String, CopyOnWriteArraySet<Observer>> registry,
+            String agentSessionId,
+            Observer observer) {
+        registry.computeIfPresent(agentSessionId, (key, set) -> {
+            set.remove(observer);
+            return set.isEmpty() ? null : set;
+        });
     }
 
     public static boolean hasApprovalObserver(String agentSessionId) {

@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -104,6 +105,8 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
             AtomicBoolean streamActive = new AtomicBoolean(true);
             AtomicBoolean responseCompleted = new AtomicBoolean(false);
             AtomicBoolean streamStarted = new AtomicBoolean(false);
+            AtomicBoolean emitterCompleted = new AtomicBoolean(false);
+            AtomicBoolean turnStopped = new AtomicBoolean(false);
             AtomicReference<Future<?>> streamFutureRef = new AtomicReference<>();
             DefaultReActFactory.DynamicContext dynamicContext = DefaultReActFactory.DynamicContext.builder()
                     .sessionId(sessionId)
@@ -115,6 +118,8 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
             Runnable cancelStream = () -> {
                 cancelStreamInternal(
                     streamActive,
+                    emitterCompleted,
+                    turnStopped,
                     streamFutureRef,
                     requestDTO.getUserId(),
                     sessionId,
@@ -156,22 +161,30 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
                     dynamicContext,
                     responseCompleted,
                     streamStarted,
+                    emitterCompleted,
+                    turnStopped,
                     cancelStream
             );
-            streamFutureRef.set(streamExecutor.submit(streamTask));
+            try {
+                streamFutureRef.set(streamExecutor.submit(streamTask));
+            } catch (RejectedExecutionException rejected) {
+                log.warn("SSE 执行器满载，拒绝新流式对话 sessionId={}", sessionId);
+                throw new IllegalStateException("当前并发 AI 对话已达上限，请稍后重试");
+            }
             if (!streamActive.get()) streamFutureRef.get().cancel(true);
 
         } catch (Exception e) {
             Throwable cause = e.getCause();
-            log.error("ReAct 流式对话初始化失败: exceptionType={} message={} causeType={}",
-                    e.getClass().getName(), e.getMessage(),
-                    cause == null ? "none" : cause.getClass().getName(), e);
+            log.error("ReAct 流式对话初始化失败: exceptionType={} causeType={}",
+                    e.getClass().getName(),
+                    cause == null ? "none" : cause.getClass().getName());
             if (registeredSessionId != null) {
                 if (registeredCancel != null) registeredCancel.run();
                 activeStreams.remove(registeredSessionId, registeredStream);
+            } else {
+                emitter.completeWithError(new IllegalStateException(AGENT_INITIALIZATION_FAILURE_MESSAGE));
             }
             requestDTO.clearRuntimeSecret();
-            emitter.completeWithError(new IllegalStateException(AGENT_INITIALIZATION_FAILURE_MESSAGE));
         }
 
         return emitter;
@@ -182,6 +195,8 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
             DefaultReActFactory.DynamicContext dynamicContext,
             AtomicBoolean responseCompleted,
             AtomicBoolean streamStarted,
+            AtomicBoolean emitterCompleted,
+            AtomicBoolean turnStopped,
             Runnable cancelStream
     ) {
         String sessionId = dynamicContext.getSessionId();
@@ -231,7 +246,7 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
 
                 responseCompleted.set(true);
                 dynamicContext.getStreamActive().set(false);
-                dynamicContext.getEmitter().complete();
+                completeEmitterSafely(dynamicContext, emitterCompleted);
                 log.info("ReAct 流式对话完成 - 步数:{}, 工具调用:{}, stopReason:{}",
                         result.getTotalSteps(), result.getTotalToolCalls(), result.getStopReason());
             } catch (Exception e) {
@@ -250,15 +265,19 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
                                 sendError.getClass().getName());
                     }
                     responseCompleted.set(true);
-                    dynamicContext.getEmitter().complete();
+                    completeEmitterSafely(dynamicContext, emitterCompleted);
                 }
             } finally {
                 dynamicContext.getStreamActive().set(false);
-                stopDatabaseTurn(dynamicContext.getDatabaseBinding());
+                if (turnStopped.compareAndSet(false, true)) {
+                    stopDatabaseTurn(dynamicContext.getDatabaseBinding());
+                }
                 if (heartbeatFuture != null) heartbeatFuture.cancel(false);
                 ToolExecutionObserverRegistry.unregister(sessionId, executionObserver);
                 activeStreams.computeIfPresent(sessionId, (id, value) ->
                         value.context() == dynamicContext ? null : value);
+                AbstractAIAgentReActSupport.clearCurrentTerminalSession();
+                AbstractAIAgentReActSupport.unbindTerminalSession(sessionId);
                 requestDTO.clearRuntimeSecret();
             }
         };
@@ -343,9 +362,13 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
             }
 
         } catch (Exception e) {
-            log.error("ReAct 普通对话异常: exceptionType={} message={}", e.getClass().getName(), e.getMessage(), e);
+            Throwable cause = e.getCause();
+            log.error("ReAct 普通对话异常: exceptionType={} causeType={}",
+                    e.getClass().getName(),
+                    cause == null ? "none" : cause.getClass().getName());
             return AGENT_EXECUTION_FAILURE_MESSAGE;
         } finally {
+            AbstractAIAgentReActSupport.clearCurrentTerminalSession();
             requestDTO.clearRuntimeSecret();
         }
     }
@@ -408,6 +431,8 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
 
     private void cancelStreamInternal(
             AtomicBoolean streamActive,
+            AtomicBoolean emitterCompleted,
+            AtomicBoolean turnStopped,
             AtomicReference<Future<?>> streamFutureRef,
             String ownerId,
             String agentSessionId,
@@ -422,7 +447,9 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
         if (subAgentOrchestrator != null) subAgentOrchestrator.cancel(ownerId, agentSessionId);
         try {
             if (databaseBinding != null) {
-                stopDatabaseTurn(databaseBinding);
+                if (turnStopped.compareAndSet(false, true)) {
+                    stopDatabaseTurn(databaseBinding);
+                }
             } else if (terminalSessionId != null) {
                 commandApprovalService.cancelSession(ownerId, agentSessionId);
                 try {
@@ -438,7 +465,21 @@ public class AIAgentReActServiceCase implements IAIAgentReActServiceCase {
                 if (streamFuture != null) streamFuture.cancel(true);
             } finally {
                 // 主动停止也必须结束无限超时的响应；不能只停止后台任务。
+                completeEmitterSafely(context, emitterCompleted);
+            }
+        }
+    }
+
+    private void completeEmitterSafely(
+            DefaultReActFactory.DynamicContext context,
+            AtomicBoolean emitterCompleted) {
+        if (!emitterCompleted.compareAndSet(false, true)) {
+            return;
+        }
+        synchronized (context) {
+            try {
                 context.getEmitter().complete();
+            } catch (Exception ignored) {
             }
         }
     }

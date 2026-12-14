@@ -71,6 +71,7 @@ public class DynamicAgentOrchestrator {
         plan.getTasks().forEach(task -> tasks.put(task.getTaskId(), task));
         Map<String, Running> running = new LinkedHashMap<>();
         Map<String, Long> startedAt = new HashMap<>();
+        Set<String> publishedCompletions = new HashSet<>();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
         try {
             while (tasks.values().stream().anyMatch(t -> t.getStatus() == TaskStatus.PENDING) || !running.isEmpty()) {
@@ -136,8 +137,11 @@ public class DynamicAgentOrchestrator {
                     DynamicTask task = tasks.get(entry.getKey());
                     Running execution = entry.getValue();
                     if (System.nanoTime() >= execution.deadline()) {
+                        execution.future().cancel(true);
                         task.setStatus(TaskStatus.TIMED_OUT);
                         task.setError("子任务超时，执行结果可能未知；未自动重试");
+                        iterator.remove();
+                        publishTaskCompletion(context, task, startedAt, publishedCompletions);
                         throw new TimeoutException(task.getError());
                     }
                     if (!execution.future().isDone()) continue;
@@ -155,6 +159,7 @@ public class DynamicAgentOrchestrator {
                                 task.getTaskId(), task.getChildSessionId(), cause);
                     }
                     iterator.remove();
+                    publishTaskCompletion(context, task, startedAt, publishedCompletions);
                 }
                 // 小步可中断等待，不占用子任务池，及时发现任意已完成任务。
                 if (!running.isEmpty()) TimeUnit.MILLISECONDS.sleep(20);
@@ -178,13 +183,7 @@ public class DynamicAgentOrchestrator {
             run.releaseIfIdle();
         }
         for (DynamicTask task : tasks.values()) {
-            long start = startedAt.getOrDefault(task.getTaskId(), System.currentTimeMillis());
-            String callId = task.getChildSessionId() == null ? "subagent-skipped-" + UUID.randomUUID() : task.getChildSessionId();
-            boolean completed = task.getStatus() == TaskStatus.COMPLETED;
-            ToolExecutionObserverRegistry.publish(context.getParentSessionId(), ToolExecutionEvent.completed(
-                    callId, "subAgent:" + task.getAgentName(), Map.of("taskId", task.getTaskId()),
-                    Map.of("success", completed, "taskStatus", task.getStatus().name(), "result", task.getResult()),
-                    completed ? "success" : "error", start, System.currentTimeMillis(), task.getResult().length(), task.getError()));
+            publishTaskCompletion(context, task, startedAt, publishedCompletions);
         }
         boolean success = tasks.values().stream().allMatch(t -> t.getStatus() == TaskStatus.COMPLETED);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -194,6 +193,26 @@ public class DynamicAgentOrchestrator {
         result.put("failedCount", tasks.values().stream().filter(t -> t.getStatus() == TaskStatus.FAILED).count());
         result.put("skippedCount", tasks.values().stream().filter(t -> t.getStatus() == TaskStatus.SKIPPED).count());
         return result;
+    }
+
+    private void publishTaskCompletion(
+            AgentExecutionContext context,
+            DynamicTask task,
+            Map<String, Long> startedAt,
+            Set<String> publishedCompletions) {
+        if (!publishedCompletions.add(task.getTaskId())) {
+            return;
+        }
+        long start = startedAt.getOrDefault(task.getTaskId(), System.currentTimeMillis());
+        String callId = task.getChildSessionId() == null
+                ? "subagent-skipped-" + UUID.randomUUID()
+                : task.getChildSessionId();
+        boolean completed = task.getStatus() == TaskStatus.COMPLETED;
+        String safeResult = task.getResult() == null ? "" : task.getResult();
+        ToolExecutionObserverRegistry.publish(context.getParentSessionId(), ToolExecutionEvent.completed(
+                callId, "subAgent:" + task.getAgentName(), Map.of("taskId", task.getTaskId()),
+                Map.of("success", completed, "taskStatus", task.getStatus().name(), "result", safeResult),
+                completed ? "success" : "error", start, System.currentTimeMillis(), safeResult.length(), task.getError()));
     }
 
     private void finishRemaining(Collection<DynamicTask> tasks, TaskStatus status, String error) {

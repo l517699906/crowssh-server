@@ -93,4 +93,16 @@ public interface ITerminalSessionPort {
      */
     boolean sessionExists(String sessionId);
 
+    /**
+     * 注册终端输出就绪监听器（收到新输出字节时立即触发）。
+     */
+    default void registerOutputListener(String sessionId, Runnable onOutput) {
+    }
+
+    /**
+     * 注销终端输出就绪监听器。
+     */
+    default void unregisterOutputListener(String sessionId, Runnable onOutput) {
+    }
+
 }

@@ -42,8 +42,11 @@ public class ManagedSessionService implements BaseSessionService {
     private static final int MAX_EVENTS = 20;
     private static final int MAX_ASSISTANT_TEXT = 2000;
     private static final int MAX_TOOL_TEXT = 1000;
+    private static final long SESSION_IDLE_TTL_MS = 60L * 60L * 1000L;
+    private static final int MAX_IN_MEMORY_SESSIONS = 500;
 
     private final InMemorySessionService delegate = new InMemorySessionService();
+    private final Map<SessionKey, Long> sessionLastAccess = new ConcurrentHashMap<>();
     private final Map<SessionKey, PendingOriginalMessage> pendingOriginalMessages = new ConcurrentHashMap<>();
     private final Map<SessionKey, ConcurrentMap<String, String>> committedOriginalMessages =
             new ConcurrentHashMap<>();
@@ -66,7 +69,9 @@ public class ManagedSessionService implements BaseSessionService {
             ConcurrentMap<String, Object> initialState,
             String sessionId
     ) {
-        return delegate.createSession(appName, userId, persistentState(initialState), sessionId);
+        evictStaleSessions();
+        return delegate.createSession(appName, userId, persistentState(initialState), sessionId)
+                .doOnSuccess(session -> sessionLastAccess.put(session.sessionKey(), System.currentTimeMillis()));
     }
 
     @Override
@@ -77,6 +82,7 @@ public class ManagedSessionService implements BaseSessionService {
             Optional<GetSessionConfig> config
     ) {
         SessionKey key = new SessionKey(appName, userId, sessionId);
+        sessionLastAccess.computeIfPresent(key, (k, v) -> System.currentTimeMillis());
         boolean fullHistoryRead = isFullHistoryRead(config);
         return delegate.getSession(appName, userId, sessionId, config)
                 .map(session -> applyHistoryGovernance(key, session, fullHistoryRead));
@@ -121,6 +127,7 @@ public class ManagedSessionService implements BaseSessionService {
         }
 
         SessionKey key = session.sessionKey();
+        sessionLastAccess.put(key, System.currentTimeMillis());
         Event persistentEvent = removeTemporaryState(event);
         captureOriginalMessage(key, event);
         return delegate.appendEvent(session, persistentEvent);
@@ -199,18 +206,21 @@ public class ManagedSessionService implements BaseSessionService {
             boolean pruneOriginalMessages
     ) {
         Map<String, String> originalMessages = committedOriginalMessages.getOrDefault(key, new ConcurrentHashMap<>());
-        List<Event> governed = new ArrayList<>(session.events().size());
-        for (Event event : session.events()) {
-            governed.add(governEvent(event, originalMessages.get(event.id())));
-        }
+        List<Event> events = session.events();
+        synchronized (events) {
+            List<Event> governed = new ArrayList<>(events.size());
+            for (Event event : events) {
+                governed.add(governEvent(event, originalMessages.get(event.id())));
+            }
 
-        trimToRecentTurns(governed);
-        trimToEventBudget(governed);
+            trimToRecentTurns(governed);
+            trimToEventBudget(governed);
 
-        session.events().clear();
-        session.events().addAll(governed);
-        if (pruneOriginalMessages) {
-            pruneCommittedMessages(key, governed);
+            events.clear();
+            events.addAll(governed);
+            if (pruneOriginalMessages) {
+                pruneCommittedMessages(key, governed);
+            }
         }
         return session;
     }
@@ -365,7 +375,35 @@ public class ManagedSessionService implements BaseSessionService {
         }
     }
 
+    private void evictStaleSessions() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<SessionKey, Long> entry : sessionLastAccess.entrySet()) {
+            if (now - entry.getValue() > SESSION_IDLE_TTL_MS && sessionLastAccess.remove(entry.getKey(), entry.getValue())) {
+                SessionKey stale = entry.getKey();
+                delegate.deleteSession(stale.appName(), stale.userId(), stale.id())
+                        .onErrorComplete()
+                        .subscribe();
+                clearSessionMetadata(stale);
+            }
+        }
+        if (sessionLastAccess.size() > MAX_IN_MEMORY_SESSIONS) {
+            sessionLastAccess.entrySet().stream()
+                    .sorted(Map.Entry.comparingByValue())
+                    .limit(sessionLastAccess.size() - MAX_IN_MEMORY_SESSIONS)
+                    .forEach(entry -> {
+                        if (sessionLastAccess.remove(entry.getKey(), entry.getValue())) {
+                            SessionKey oldest = entry.getKey();
+                            delegate.deleteSession(oldest.appName(), oldest.userId(), oldest.id())
+                                    .onErrorComplete()
+                                    .subscribe();
+                            clearSessionMetadata(oldest);
+                        }
+                    });
+        }
+    }
+
     private void clearSessionMetadata(SessionKey key) {
+        sessionLastAccess.remove(key);
         pendingOriginalMessages.remove(key);
         committedOriginalMessages.remove(key);
         sessionCleanup.accept(key.id());

@@ -14,12 +14,18 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -39,20 +45,14 @@ public class TerminalSessionPort implements ITerminalSessionPort {
     private static final String TERMINAL_TYPE = "xterm-256color";
     private static final long COMMAND_CANCEL_GRACE_MS = 2000;
     private static final long OUTPUT_DRAIN_TIMEOUT_MS = 2000;
+    private static final long INITIAL_SHELL_OUTPUT_TIMEOUT_MS = 3000;
     private static final long SHELL_INTEGRATION_READY_TIMEOUT_MS = 2000;
+    private static final int MAX_FRONT_BUFFER_CHARS = 2 * 1024 * 1024;
+    private static final int MAX_AI_COMMAND_RESULT_CHARS = 1024 * 1024;
+    private static final String BUFFER_TRUNCATED_NOTICE = "[终端输出缓冲已截断]\r\n";
+    private static final String RESULT_TRUNCATED_MARKER = "\n[输出已截断]";
     private static final String WORKING_DIRECTORY_SHELL_INTEGRATION_READY_SEQUENCE =
             "\u001B]777;crowssh-shell-integration-ready\u0007";
-    private static final String WORKING_DIRECTORY_SHELL_INTEGRATION =
-            " __crowssh_emit_cwd() { printf '\\033]7;file://crowssh%s\\007' \"$PWD\"; }; "
-                    + "if [ -n \"${BASH_VERSION:-}\" ]; then "
-                    + "case \";${PROMPT_COMMAND:-};\" in *\";__crowssh_emit_cwd;\"*) ;; "
-                    + "*) PROMPT_COMMAND=\"__crowssh_emit_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}\" ;; esac; "
-                    + "elif [ -n \"${ZSH_VERSION:-}\" ]; then "
-                    + "autoload -Uz add-zsh-hook >/dev/null 2>&1 "
-                    + "&& add-zsh-hook precmd __crowssh_emit_cwd; "
-                    + "else PS1='$(__crowssh_emit_cwd)'\"${PS1:-}\"; fi; "
-                    + "printf '\\033]777;crowssh-shell-integration-ready\\007'; "
-                    + "__crowssh_emit_cwd";
 
     private final SshSessionPort sshSessionService;
 
@@ -96,9 +96,17 @@ public class TerminalSessionPort implements ITerminalSessionPort {
     /** sessionId -> Shell 集成命令回显过滤器 */
     private final Map<String, OneShotTerminalOutputFilter> shellIntegrationOutputFilters = new ConcurrentHashMap<>();
 
+    /** sessionId -> 输出到达通知监听器 */
+    private final Map<String, CopyOnWriteArrayList<Runnable>> outputListeners = new ConcurrentHashMap<>();
+
+    /** sessionId -> 初始输出与集成就绪等待锁 */
+    private final Map<String, Object> lifecycleMonitors = new ConcurrentHashMap<>();
+
     @Override
     public String openTerminal(String connectionId, int cols, int rows) {
         String sessionId = UUID.randomUUID().toString().replace("-", "");
+        String oscHost = "crowssh-" + UUID.randomUUID().toString().replace("-", "");
+        Object monitor = new Object();
 
         try {
             Session.Shell channel = openShell(connectionId, cols, rows);
@@ -111,19 +119,24 @@ public class TerminalSessionPort implements ITerminalSessionPort {
             inputStreams.put(sessionId, in);
             outputStreams.put(sessionId, out);
             outputBuffers.put(sessionId, new StringBuilder());
+            lifecycleMonitors.put(sessionId, monitor);
             workingDirectoryTrackers.put(sessionId, new TerminalWorkingDirectoryTracker(
-                    workingDirectory -> updateWorkingDirectory(sessionId, workingDirectory)));
+                    oscHost, workingDirectory -> updateWorkingDirectory(sessionId, workingDirectory)));
             // 启动输出读取线程，持续读取 shell 输出到缓冲区
             startOutputReader(sessionId, in);
 
             StringBuilder buffer = outputBuffers.get(sessionId);
-            waitForInitialShellOutput(buffer);
+            try {
+                waitForInitialShellOutput(buffer, monitor);
 
-            OneShotTerminalOutputFilter outputFilter =
-                    new OneShotTerminalOutputFilter(WORKING_DIRECTORY_SHELL_INTEGRATION_READY_SEQUENCE);
-            shellIntegrationOutputFilters.put(sessionId, outputFilter);
-            installWorkingDirectoryTracking(sessionId, out);
-            waitForShellIntegrationReady(sessionId, outputFilter, out);
+                OneShotTerminalOutputFilter outputFilter =
+                        new OneShotTerminalOutputFilter(WORKING_DIRECTORY_SHELL_INTEGRATION_READY_SEQUENCE);
+                shellIntegrationOutputFilters.put(sessionId, outputFilter);
+                installWorkingDirectoryTracking(sessionId, out, oscHost);
+                waitForShellIntegrationReady(sessionId, outputFilter, out, monitor);
+            } finally {
+                lifecycleMonitors.remove(sessionId, monitor);
+            }
 
             log.info("终端会话打开成功 sessionId={} connectionId={}", sessionId, connectionId);
             return sessionId;
@@ -139,7 +152,7 @@ public class TerminalSessionPort implements ITerminalSessionPort {
 
     @Override
     public void write(String sessionId, String command) {
-        ReentrantLock commandLock = terminalWriteLocks.computeIfAbsent(sessionId, key -> new ReentrantLock(true));
+        ReentrantLock commandLock = terminalWriteLocks.computeIfAbsent(sessionId, key -> new ReentrantLock());
         commandLock.lock();
         try {
             ensureSessionOpen(sessionId);
@@ -252,14 +265,14 @@ public class TerminalSessionPort implements ITerminalSessionPort {
 
         String safeCommand = command == null ? "" : command;
         String execCommandText = commandInWorkingDirectory(safeCommand, workingDirectories.get(sessionId));
-        StringBuilder resultBuffer = new StringBuilder();
+        BoundedCommandBuffer resultBuffer = new BoundedCommandBuffer(MAX_AI_COMMAND_RESULT_CHARS);
         Session execSession = null;
         Session.Command execCommand = null;
         Thread stdoutReader = null;
         Thread stderrReader = null;
         boolean timedOut = false;
         try {
-            appendToTerminal(frontBuffer, "\r\n$ " + safeCommand + "\r\n");
+            appendToTerminal(sessionId, frontBuffer, "\r\n$ " + safeCommand + "\r\n");
 
             execSession = sshSessionService.openSession(connectionId);
             execCommand = execSession.exec(execCommandText);
@@ -287,10 +300,7 @@ public class TerminalSessionPort implements ITerminalSessionPort {
             closeQuietly(execCommand, "AI 命令 channel", sessionId);
             joinOutputReaders(stdoutReader, stderrReader, OUTPUT_DRAIN_TIMEOUT_MS);
 
-            String output;
-            synchronized (resultBuffer) {
-                output = normalizeCommandOutput(resultBuffer.toString());
-            }
+            String output = normalizeCommandOutput(resultBuffer.text());
 
             if (timedOut) {
                 return new CommandExecutionResult(output, -1, true, false);
@@ -308,12 +318,12 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         } finally {
             if (execCommand != null) {
                 activeCommands.remove(sessionId, execCommand);
+                if (execCommand.isOpen()) {
+                    closeQuietly(execCommand, "AI 命令 channel", sessionId);
+                }
             }
-            if (execCommand == null) {
-                closeQuietly(execSession, "AI exec session", sessionId);
-            } else if (execCommand.isOpen()) {
-                closeQuietly(execCommand, "AI 命令 channel", sessionId);
-            }
+            joinOutputReadersQuietly(stdoutReader, stderrReader, OUTPUT_DRAIN_TIMEOUT_MS);
+            closeQuietly(execSession, "AI exec session", sessionId);
         }
     }
 
@@ -332,10 +342,11 @@ public class TerminalSessionPort implements ITerminalSessionPort {
             String sessionId,
             String streamName,
             InputStream input,
-            StringBuilder resultBuffer,
+            BoundedCommandBuffer resultBuffer,
             StringBuilder frontBuffer) {
         Thread reader = new Thread(() -> {
             byte[] bytes = new byte[4096];
+            Utf8StreamDecoder decoder = new Utf8StreamDecoder();
             try {
                 while (true) {
                     int length;
@@ -345,13 +356,18 @@ public class TerminalSessionPort implements ITerminalSessionPort {
                         continue;
                     }
                     if (length < 0) {
+                        String tail = decoder.finish();
+                        if (!tail.isEmpty()) {
+                            resultBuffer.append(tail);
+                            appendToTerminal(sessionId, frontBuffer, normalizeTerminalOutput(tail));
+                        }
                         return;
                     }
-                    String text = new String(bytes, 0, length, StandardCharsets.UTF_8);
-                    synchronized (resultBuffer) {
+                    String text = decoder.decode(bytes, 0, length);
+                    if (!text.isEmpty()) {
                         resultBuffer.append(text);
+                        appendToTerminal(sessionId, frontBuffer, normalizeTerminalOutput(text));
                     }
-                    appendToTerminal(frontBuffer, normalizeTerminalOutput(text));
                 }
             } catch (IOException e) {
                 log.debug("读取 AI 命令{}失败 sessionId={} reason={}",
@@ -367,6 +383,12 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         long deadline = System.currentTimeMillis() + timeoutMs;
         joinOutputReader(stdoutReader, deadline);
         joinOutputReader(stderrReader, deadline);
+    }
+
+    private void joinOutputReadersQuietly(Thread stdoutReader, Thread stderrReader, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        joinOutputReaderQuietly(stdoutReader, deadline);
+        joinOutputReaderQuietly(stderrReader, deadline);
     }
 
     private void joinOutputReader(Thread reader, long deadline) {
@@ -385,6 +407,26 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         }
     }
 
+    private void joinOutputReaderQuietly(Thread reader, long deadline) {
+        if (reader == null || !reader.isAlive()) {
+            return;
+        }
+        long remaining = deadline - System.currentTimeMillis();
+        if (remaining <= 0) {
+            return;
+        }
+        boolean interrupted = Thread.interrupted();
+        try {
+            reader.join(remaining);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     private void signalCommand(Session.Command command, Signal signal, String sessionId) {
         try {
             command.signal(signal);
@@ -393,9 +435,29 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         }
     }
 
-    private void appendToTerminal(StringBuilder buffer, String text) {
+    private void appendToTerminal(String sessionId, StringBuilder buffer, String text) {
+        if (buffer == null || text == null || text.isEmpty()) {
+            return;
+        }
         synchronized (buffer) {
-            buffer.append(text);
+            appendBounded(buffer, text);
+        }
+        notifyOutputListeners(sessionId);
+    }
+
+    private static void appendBounded(StringBuilder buffer, String text) {
+        buffer.append(text);
+        if (buffer.length() > MAX_FRONT_BUFFER_CHARS) {
+            int keepLength = MAX_FRONT_BUFFER_CHARS / 2;
+            int deleteEnd = buffer.length() - keepLength;
+            if (deleteEnd > 0 && deleteEnd < buffer.length()
+                    && Character.isLowSurrogate(buffer.charAt(deleteEnd))) {
+                deleteEnd++;
+            }
+            buffer.delete(0, deleteEnd);
+            if (!buffer.toString().startsWith(BUFFER_TRUNCATED_NOTICE)) {
+                buffer.insert(0, BUFFER_TRUNCATED_NOTICE);
+            }
         }
     }
 
@@ -450,6 +512,40 @@ public class TerminalSessionPort implements ITerminalSessionPort {
                 && Boolean.TRUE.equals(readerAlive.get(sessionId));
     }
 
+    @Override
+    public void registerOutputListener(String sessionId, Runnable onOutput) {
+        if (sessionId == null || onOutput == null || !sessionExists(sessionId)) {
+            return;
+        }
+        outputListeners.computeIfAbsent(sessionId, key -> new CopyOnWriteArrayList<>())
+                .addIfAbsent(onOutput);
+    }
+
+    @Override
+    public void unregisterOutputListener(String sessionId, Runnable onOutput) {
+        if (sessionId == null || onOutput == null) {
+            return;
+        }
+        CopyOnWriteArrayList<Runnable> listeners = outputListeners.get(sessionId);
+        if (listeners != null) {
+            listeners.remove(onOutput);
+        }
+    }
+
+    private void notifyOutputListeners(String sessionId) {
+        CopyOnWriteArrayList<Runnable> listeners = outputListeners.get(sessionId);
+        if (listeners == null || listeners.isEmpty()) {
+            return;
+        }
+        for (Runnable listener : listeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException e) {
+                log.debug("触发终端输出监听器异常 sessionId={} reason={}", sessionId, e.getMessage());
+            }
+        }
+    }
+
     // ========== 内部方法 ==========
 
     private Session.Shell openShell(String connectionId, int cols, int rows) throws IOException {
@@ -468,40 +564,65 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         }
     }
 
-    private void installWorkingDirectoryTracking(String sessionId, OutputStream output) throws IOException {
-        output.write((WORKING_DIRECTORY_SHELL_INTEGRATION + "\r").getBytes(StandardCharsets.UTF_8));
+    private void installWorkingDirectoryTracking(String sessionId, OutputStream output, String oscHost)
+            throws IOException {
+        String command = " __crowssh_emit_cwd() { printf '\\033]7;file://" + oscHost + "%s\\007' \"$PWD\"; }; "
+                + "if [ -n \"${BASH_VERSION:-}\" ]; then "
+                + "case \";${PROMPT_COMMAND:-};\" in *\";__crowssh_emit_cwd;\"*) ;; "
+                + "*) PROMPT_COMMAND=\"__crowssh_emit_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}\" ;; esac; "
+                + "elif [ -n \"${ZSH_VERSION:-}\" ]; then "
+                + "autoload -Uz add-zsh-hook >/dev/null 2>&1 "
+                + "&& add-zsh-hook precmd __crowssh_emit_cwd; "
+                + "else PS1='$(__crowssh_emit_cwd)'\"${PS1:-}\"; fi; "
+                + "printf '\\033]777;crowssh-shell-integration-ready\\007'; "
+                + "__crowssh_emit_cwd";
+        output.write((command + "\r").getBytes(StandardCharsets.UTF_8));
         output.flush();
         log.debug("已安装终端工作目录跟踪 sessionId={}", sessionId);
     }
 
-    private void waitForInitialShellOutput(StringBuilder buffer) {
-        long waitDeadline = System.currentTimeMillis() + 3000;
-        try {
+    private void waitForInitialShellOutput(StringBuilder buffer, Object monitor) {
+        long waitDeadline = System.currentTimeMillis() + INITIAL_SHELL_OUTPUT_TIMEOUT_MS;
+        synchronized (monitor) {
             while (System.currentTimeMillis() < waitDeadline) {
                 synchronized (buffer) {
                     if (!buffer.isEmpty()) {
-                        break;
+                        return;
                     }
                 }
-                Thread.sleep(30);
+                long remaining = waitDeadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    monitor.wait(Math.min(remaining, 100L));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
-            Thread.sleep(200);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
         }
     }
 
     private void waitForShellIntegrationReady(
             String sessionId,
             OneShotTerminalOutputFilter outputFilter,
-            OutputStream output) {
+            OutputStream output,
+            Object monitor) {
         long waitDeadline = System.currentTimeMillis() + SHELL_INTEGRATION_READY_TIMEOUT_MS;
-        try {
+        synchronized (monitor) {
             while (System.currentTimeMillis() < waitDeadline && !outputFilter.isComplete()) {
-                Thread.sleep(10);
+                long remaining = waitDeadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    monitor.wait(Math.min(remaining, 100L));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
         }
 
         boolean ready = outputFilter.release();
@@ -552,6 +673,7 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         readerAlive.put(sessionId, true);
         Thread reader = new Thread(() -> {
             byte[] buf = new byte[4096];
+            Utf8StreamDecoder decoder = new Utf8StreamDecoder();
             try {
                 while (Boolean.TRUE.equals(readerAlive.get(sessionId))) {
                     int len;
@@ -564,6 +686,11 @@ public class TerminalSessionPort implements ITerminalSessionPort {
                     if (len == -1) {
                         log.warn("终端 Shell Channel EOF sessionId={}", sessionId);
                         DIAGNOSTIC.warn("event=terminal_reader_eof sessionId={}", sessionId);
+                        String tail = decoder.finish();
+                        if (!tail.isEmpty()) {
+                            StringBuilder buffer = outputBuffers.get(sessionId);
+                            appendToTerminal(sessionId, buffer, tail);
+                        }
                         break;
                     }
                     TerminalWorkingDirectoryTracker tracker = workingDirectoryTrackers.get(sessionId);
@@ -571,14 +698,23 @@ public class TerminalSessionPort implements ITerminalSessionPort {
                         tracker.accept(buf, 0, len);
                     }
                     OneShotTerminalOutputFilter outputFilter = shellIntegrationOutputFilters.get(sessionId);
-                    byte[] visibleBytes = outputFilter == null
-                            ? java.util.Arrays.copyOf(buf, len)
-                            : outputFilter.filter(buf, 0, len);
-                    String text = new String(visibleBytes, StandardCharsets.UTF_8);
-                    StringBuilder buffer = outputBuffers.get(sessionId);
-                    if (buffer != null) {
-                        synchronized (buffer) {
-                            buffer.append(text);
+                    String text;
+                    if (outputFilter == null) {
+                        text = len == 0 ? "" : decoder.decode(buf, 0, len);
+                    } else {
+                        byte[] visibleBytes = outputFilter.filter(buf, 0, len);
+                        text = visibleBytes.length == 0
+                                ? ""
+                                : decoder.decode(visibleBytes, 0, visibleBytes.length);
+                    }
+                    if (!text.isEmpty()) {
+                        StringBuilder buffer = outputBuffers.get(sessionId);
+                        appendToTerminal(sessionId, buffer, text);
+                    }
+                    Object monitor = lifecycleMonitors.get(sessionId);
+                    if (monitor != null) {
+                        synchronized (monitor) {
+                            monitor.notifyAll();
                         }
                     }
                 }
@@ -659,8 +795,101 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         workingDirectories.remove(sessionId);
         workingDirectoryTrackers.remove(sessionId);
         shellIntegrationOutputFilters.remove(sessionId);
+        outputListeners.remove(sessionId);
+        Object monitor = lifecycleMonitors.remove(sessionId);
+        if (monitor != null) {
+            synchronized (monitor) {
+                monitor.notifyAll();
+            }
+        }
         terminalWriteLocks.remove(sessionId);
         commandExecutionLocks.remove(sessionId);
+    }
+
+    private static final class BoundedCommandBuffer {
+        private final int maxChars;
+        private final StringBuilder buffer = new StringBuilder();
+        private boolean truncated;
+
+        private BoundedCommandBuffer(int maxChars) {
+            this.maxChars = maxChars;
+        }
+
+        private synchronized void append(String text) {
+            if (truncated || text == null || text.isEmpty()) {
+                return;
+            }
+            int remaining = maxChars - buffer.length();
+            if (remaining <= 0) {
+                truncated = true;
+                return;
+            }
+            if (text.length() <= remaining) {
+                buffer.append(text);
+            } else {
+                int end = remaining;
+                if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) {
+                    end--;
+                }
+                buffer.append(text, 0, end);
+                buffer.append(RESULT_TRUNCATED_MARKER);
+                truncated = true;
+            }
+        }
+
+        private synchronized String text() {
+            return buffer.toString();
+        }
+    }
+
+    /**
+     * Stateful UTF-8 stream decoder preserving trailing multi-byte sequences across read chunks.
+     */
+    static final class Utf8StreamDecoder {
+        private final CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        private byte[] pending = new byte[0];
+
+        synchronized String decode(byte[] input, int offset, int length) {
+            if (input == null || length <= 0) {
+                return "";
+            }
+            byte[] combined;
+            if (pending.length == 0) {
+                combined = input;
+            } else {
+                combined = new byte[pending.length + length];
+                System.arraycopy(pending, 0, combined, 0, pending.length);
+                System.arraycopy(input, offset, combined, pending.length, length);
+                offset = 0;
+                length = combined.length;
+                pending = new byte[0];
+            }
+            ByteBuffer in = ByteBuffer.wrap(combined, offset, length);
+            CharBuffer out = CharBuffer.allocate(length + 4);
+            CoderResult result = decoder.decode(in, out, false);
+            if (result.isError()) {
+                // CodingErrorAction.REPLACE handles malformed bytes; shouldn't occur here.
+            }
+            if (in.hasRemaining()) {
+                pending = new byte[in.remaining()];
+                in.get(pending);
+            }
+            out.flip();
+            return out.toString();
+        }
+
+        synchronized String finish() {
+            ByteBuffer in = ByteBuffer.wrap(pending);
+            pending = new byte[0];
+            CharBuffer out = CharBuffer.allocate(8);
+            decoder.decode(in, out, true);
+            decoder.flush(out);
+            decoder.reset();
+            out.flip();
+            return out.toString();
+        }
     }
 
     private static String sanitize(String value) {

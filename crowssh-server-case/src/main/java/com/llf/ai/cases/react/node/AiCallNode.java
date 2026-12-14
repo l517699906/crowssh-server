@@ -98,22 +98,26 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
 
         // 1. 获取最新用户消息
         String lastUserMessage = getLastUserMessage(requestParameter, dynamicContext);
+        boolean isDatabaseTurn = dynamicContext.getDatabaseBinding() != null;
 
-        // 1.1 意图识别：复用当前智能体的模型配置，不单独配置意图识别模型
-        //     步骤：①configure 注入 API → ②classify 识别 → ③存入上下文 → ④不硬路由
-        recognizeIntent(lastUserMessage, dynamicContext);
+        // 1.1 意图识别：仅对 SSH 链路启用，DB 链路不消费意图提示
+        if (!isDatabaseTurn) {
+            recognizeIntent(lastUserMessage, dynamicContext);
+        }
 
         // 2. 重置当前轮次缓冲
         dynamicContext.resetRoundBuffers();
         dynamicContext.resetRoundToolCalls();
 
-        // 3. 裁剪消息历史（优先级 + 滑动窗口混合策略，token 预算来自配置 crowssh.react.token-budget）
-        List<Map<String, Object>> trimmedHistory = trimHistory(dynamicContext);
-        dynamicContext.setMessageHistory(new ArrayList<>(trimmedHistory));
+        // 3. 裁剪消息历史（仅非 DB 链路使用，DB 不构造 enrichedMessage）
+        if (!isDatabaseTurn) {
+            List<Map<String, Object>> trimmedHistory = trimHistory(dynamicContext);
+            dynamicContext.setMessageHistory(new ArrayList<>(trimmedHistory));
+        }
 
         // 4. 显式绑定工具执行上下文。Spring AI 适配层不会向 ADK 工具传递 ToolContext。
         String terminalSessionId = dynamicContext.getTerminalSessionId();
-        if (dynamicContext.getDatabaseBinding() == null) SshExecuteAdkTool.setCurrentExecutionContext(
+        if (!isDatabaseTurn) SshExecuteAdkTool.setCurrentExecutionContext(
                 requestParameter.getUserId(),
                 terminalSessionId,
                 requestParameter.getConnectionId(),
@@ -121,7 +125,7 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
         );
 
         // 5. 构建动态上下文并注入用户消息
-        String enrichedMessage = dynamicContext.getDatabaseBinding() == null
+        String enrichedMessage = !isDatabaseTurn
                 ? buildEnrichedMessage(lastUserMessage, dynamicContext) : lastUserMessage;
         log.debug("注入动态上下文后消息长度: {} -> {}", lastUserMessage.length(), enrichedMessage.length());
 
@@ -134,61 +138,61 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
 
         // 7. 通过领域服务调用 ADK Runner，保留会话和 SSH 资源归属校验
         StringBuilder textAccumulator = new StringBuilder();
+        StreamTextTracker streamTracker = new StreamTextTracker();
         boolean hasError = false;
 
         log.info("调用 ADK Runner，用户消息长度: {}", lastUserMessage.length());
 
         try {
-            if (dynamicContext.getDatabaseBinding() != null) {
+            if (isDatabaseTurn) {
                 chatService.consumeDatabaseMessage(dynamicContext.getAgentId(), dynamicContext.getDatabaseBinding(),
                         enrichedMessage, lastUserMessage, event -> {
                             if (Thread.currentThread().isInterrupted()
                                     || (dynamicContext.isStreaming() && !dynamicContext.getStreamActive().get())) {
                                 throw new CancellationException("流式连接已结束");
                             }
-                            String eventText = extractTextContent(event);
-                            if (!eventText.isBlank()) textAccumulator.append(eventText);
+                            handleStreamEventText(dynamicContext, event, textAccumulator, streamTracker);
                         });
             } else {
-            Iterator<Event> events = chatService.handleEnrichedMessageStream(
-                    dynamicContext.getAgentId(),
-                    dynamicContext.getUserId(),
-                    dynamicContext.getSessionId(),
-                    enrichedMessage,
-                    lastUserMessage,
-                    terminalSessionId,
-                    requestParameter.getConnectionId()
-            ).blockingIterable().iterator();
+                Iterator<Event> events = chatService.handleEnrichedMessageStream(
+                        dynamicContext.getAgentId(),
+                        dynamicContext.getUserId(),
+                        dynamicContext.getSessionId(),
+                        enrichedMessage,
+                        lastUserMessage,
+                        terminalSessionId,
+                        requestParameter.getConnectionId()
+                ).blockingIterable().iterator();
 
-            int eventCount = 0;
-            while (events.hasNext()) {
-                if (Thread.currentThread().isInterrupted()
-                        || (dynamicContext.isStreaming() && !dynamicContext.getStreamActive().get())) {
-                    throw new CancellationException("流式连接已结束");
+                int eventCount = 0;
+                while (events.hasNext()) {
+                    if (Thread.currentThread().isInterrupted()
+                            || (dynamicContext.isStreaming() && !dynamicContext.getStreamActive().get())) {
+                        throw new CancellationException("流式连接已结束");
+                    }
+                    Event event = events.next();
+                    eventCount++;
+
+                    String eventText = extractTextContent(event);
+                    log.debug("处理第 {} 个事件: partial={}, final={}, content_len={}",
+                            eventCount,
+                            event.partial().orElse(false),
+                            event.finalResponse(),
+                            eventText.length());
+
+                    handleStreamEventText(dynamicContext, event, textAccumulator, streamTracker);
                 }
-                Event event = events.next();
-                eventCount++;
 
-                String eventText = extractTextContent(event);
-                log.debug("处理第 {} 个事件: final={}, content_len={}",
-                        eventCount,
-                        event.finalResponse(),
-                        eventText.length());
-
-                // 7.1 缓冲模型文本，等待本轮工具结果齐备后再做一致性校验和发布。
-                if (!eventText.isBlank()) {
-                    textAccumulator.append(eventText);
-                }
-            }
-
-            log.info("ADK Runner 事件流处理完成，共 {} 个事件", eventCount);
+                log.info("ADK Runner 事件流处理完成，共 {} 个事件", eventCount);
             }
 
         } catch (Exception e) {
             if (e instanceof CancellationException || Thread.currentThread().isInterrupted()) {
                 throw e;
             }
-            log.error("ADK Runner 调用失败: exceptionType={} message={}", e.getClass().getName(), e.getMessage(), e);
+            Throwable cause = e.getCause();
+            log.error("ADK Runner 调用失败: exceptionType={} causeType={}",
+                    e.getClass().getName(), cause == null ? "none" : cause.getClass().getName());
             hasError = true;
             dynamicContext.setErrorMessage(AGENT_EXECUTION_FAILURE_MESSAGE);
             dynamicContext.setStopReason("error");
@@ -198,7 +202,7 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
         }
 
         int roundToolCalls = processCompletedToolEvents(dynamicContext);
-        publishReconciledText(dynamicContext, textAccumulator, hasError);
+        publishReconciledText(dynamicContext, textAccumulator, streamTracker.emittedAnyText, hasError);
         if (!textAccumulator.isEmpty()) {
             saveAssistantMessage(dynamicContext, textAccumulator.toString());
         }
@@ -302,9 +306,63 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
                 .reduce("", String::concat);
     }
 
+    private static final class StreamTextTracker {
+        boolean seenPartial;
+        boolean emittedAnyText;
+    }
+
+    private void handleStreamEventText(
+            DefaultReActFactory.DynamicContext dynamicContext,
+            Event event,
+            StringBuilder textAccumulator,
+            StreamTextTracker tracker
+    ) {
+        String eventText = extractTextContent(event);
+        if (eventText.isEmpty()) {
+            return;
+        }
+        boolean isPartial = event.partial().orElse(false);
+        String deltaToEmit = null;
+        if (isPartial) {
+            tracker.seenPartial = true;
+            textAccumulator.append(eventText);
+            deltaToEmit = eventText;
+        } else {
+            String accumulated = textAccumulator.toString();
+            if (tracker.seenPartial && !accumulated.isEmpty()) {
+                if (eventText.equals(accumulated)) {
+                    return;
+                }
+                if (eventText.startsWith(accumulated)) {
+                    String suffix = eventText.substring(accumulated.length());
+                    if (suffix.isEmpty()) {
+                        return;
+                    }
+                    textAccumulator.append(suffix);
+                    deltaToEmit = suffix;
+                } else {
+                    textAccumulator.append(eventText);
+                    deltaToEmit = eventText;
+                }
+            } else {
+                textAccumulator.append(eventText);
+                deltaToEmit = eventText;
+            }
+        }
+        if (deltaToEmit != null && !deltaToEmit.isEmpty() && dynamicContext.isStreaming()) {
+            try {
+                sendTextEvent(dynamicContext, deltaToEmit, textAccumulator.toString());
+                tracker.emittedAnyText = true;
+            } catch (Exception sendError) {
+                log.debug("流式文本推送失败: exceptionType={}", sendError.getClass().getName());
+            }
+        }
+    }
+
     private void publishReconciledText(
             DefaultReActFactory.DynamicContext dynamicContext,
             StringBuilder textAccumulator,
+            boolean alreadyEmitted,
             boolean hasError
     ) throws Exception {
         String originalText = textAccumulator.toString();
@@ -313,7 +371,8 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
                 : toolResultConsistencyGuard.reconcile(
                         originalText, dynamicContext.getCurrentToolResults());
 
-        if (!resolvedText.equals(originalText)) {
+        boolean rewritten = !resolvedText.equals(originalText);
+        if (rewritten) {
             log.warn("模型文本与工具执行事实冲突，已使用服务端工具结果兜底: toolResultCount={}",
                     dynamicContext.getCurrentToolResults().size());
         }
@@ -323,7 +382,9 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
         dynamicContext.setAssistantContent(new StringBuilder(resolvedText));
         if (!resolvedText.isBlank()) {
             dynamicContext.appendAssistantMessage(resolvedText);
-            sendTextEvent(dynamicContext, resolvedText, resolvedText);
+            if (!alreadyEmitted || rewritten) {
+                sendTextEvent(dynamicContext, resolvedText, resolvedText);
+            }
         }
     }
 
@@ -373,21 +434,25 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
                 dynamicContext.addRecentCommand(event.getCommand());
             }
 
-            promptService.detectAndRecordMilestone(
-                    dynamicContext.getSessionId(), "tool", milestoneContent(event));
+            if (dynamicContext.getDatabaseBinding() == null) {
+                promptService.detectAndRecordMilestone(
+                        dynamicContext.getSessionId(), "tool", milestoneContent(event));
+            }
 
             // ADK 自动执行工具时不会经过 ToolCallNode，补齐持久化与长期记忆提取闭环。
             saveToolMessage(dynamicContext, event.getToolName(), event.getToolCallId(),
                     resultContent, isSuccessfulToolEvent(event, resultContent));
 
-            // 日志验证点：这里是工具事实进入上下文缓存的唯一 ReAct 写入点，下一轮才会注入摘要。
-            log.info("[上下文管理] [工具执行摘要] AiCallNode 写入: sessionId={}, toolName={}, status={}, resultLength={}",
-                    dynamicContext.getSessionId(), event.getToolName(), event.getStatus(), resultContent.length());
-            chatContextService.pushToolResult(
-                    dynamicContext.getSessionId(), event.getToolName(), resultContent);
+            if (dynamicContext.getDatabaseBinding() == null) {
+                // 日志验证点：这里是工具事实进入上下文缓存的唯一 ReAct 写入点，下一轮才会注入摘要。
+                log.info("[上下文管理] [工具执行摘要] AiCallNode 写入: sessionId={}, toolName={}, status={}, resultLength={}",
+                        dynamicContext.getSessionId(), event.getToolName(), event.getStatus(), resultContent.length());
+                chatContextService.pushToolResult(
+                        dynamicContext.getSessionId(), event.getToolName(), resultContent);
 
-            // 反馈回路：根据工具结果判定当前意图是否走偏，必要时重分类
-            handleIntentFeedback(dynamicContext, resultContent);
+                // 反馈回路：根据工具结果判定当前意图是否走偏，必要时重分类
+                handleIntentFeedback(dynamicContext, resultContent);
+            }
         }
         return completedEvents.size();
     }
@@ -406,7 +471,8 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
                     dynamicContext.getStep() == 0
             );
         } catch (RuntimeException e) {
-            log.warn("保存用户消息与长期记忆失败 sessionId={}", dynamicContext.getSessionId(), e);
+            log.warn("保存用户消息与长期记忆失败 sessionId={} exceptionType={}",
+                    dynamicContext.getSessionId(), e.getClass().getSimpleName());
         }
     }
 
@@ -419,7 +485,8 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
             longTermMemoryService.saveAssistantMessage(
                     dynamicContext.getUserId(), dynamicContext.getSessionId(), message);
         } catch (RuntimeException e) {
-            log.warn("保存助手消息与长期记忆失败 sessionId={}", dynamicContext.getSessionId(), e);
+            log.warn("保存助手消息与长期记忆失败 sessionId={} exceptionType={}",
+                    dynamicContext.getSessionId(), e.getClass().getSimpleName());
         }
     }
 
@@ -447,8 +514,8 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
                     success
             );
         } catch (RuntimeException e) {
-            log.warn("保存工具消息与长期记忆失败 sessionId={}, tool={}",
-                    dynamicContext.getSessionId(), toolName, e);
+            log.warn("保存工具消息与长期记忆失败 sessionId={}, tool={}, exceptionType={}",
+                    dynamicContext.getSessionId(), toolName, e.getClass().getSimpleName());
         }
     }
 
@@ -466,13 +533,16 @@ public class AiCallNode extends AbstractAIAgentReActSupport {
                 || "cancelled".equalsIgnoreCase(status))) {
             return false;
         }
-        String normalized = resultContent == null ? "" : resultContent.toLowerCase(Locale.ROOT);
-        return !(normalized.contains("permission denied")
-                || normalized.contains("connection refused")
-                || normalized.contains("no such file")
-                || normalized.contains("not found")
-                || normalized.contains("failed")
-                || normalized.contains("error"));
+        if (result != null && result.containsKey("success")) {
+            return Boolean.TRUE.equals(result.get("success"));
+        }
+        if (!"success".equalsIgnoreCase(status)) {
+            return false;
+        }
+        String lower = resultContent == null ? "" : resultContent.toLowerCase(Locale.ROOT);
+        return !lower.contains("error")
+                && !lower.contains("failed")
+                && !lower.contains("permission denied");
     }
 
     private String milestoneContent(ToolExecutionEvent event) {

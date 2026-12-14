@@ -29,7 +29,9 @@ public class AiAgentAutoConfig implements ApplicationListener<ApplicationReadyEv
                     ? 0
                     : aiAgentAutoConfigProperties.getTables().size();
             log.info("Ai Agent 智能体装配，配置数量: {}", agentCount);
-
+            if (agentCount == 0) {
+                return;
+            }
             armoryService.acceptArmoryAgents(new ArrayList<>(aiAgentAutoConfigProperties.getTables().values()));
         } catch (Exception e) {
             throw new RuntimeException(e);

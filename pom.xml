@@ -8,7 +8,7 @@
     <repository>
       <id>nexus-aliyun</id>
       <name>nexus-aliyun</name>
-      <url>http://maven.aliyun.com/nexus/content/groups/public/</url>
+      <url>https://maven.aliyun.com/nexus/content/groups/public/</url>
       <releases/>
       <snapshots>
         <enabled>false</enabled>
@@ -21,7 +21,6 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.source>17</maven.compiler.source>
     <maven.compiler.target>17</maven.compiler.target>
-    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <crowssh.test.groups></crowssh.test.groups>
     <crowssh.test.excluded-groups>com.llf.ai.test.support.IntegrationTest</crowssh.test.excluded-groups>
   </properties>
@@ -266,21 +265,21 @@
         <activeByDefault>true</activeByDefault>
       </activation>
       <properties>
-        <java_jvm>-Xms1G -Xmx1G -server  -XX:MaxPermSize=256M -Xss256K -Dspring.profiles.active=test -XX:+DisableExplicitGC -XX:+UseG1GC  -XX:LargePageSizeInBytes=128m -XX:+UseFastAccessorMethods -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/export/Logs/ai-agent-scaffold-boot -Xloggc:/export/Logs/ai-agent-scaffold-boot/gc-ai-agent-scaffold-boot.log -XX:+PrintGCDetails -XX:+PrintGCDateStamps</java_jvm>
+        <java_jvm>-Xms1G -Xmx1G -XX:MaxMetaspaceSize=256M -Xss256K -Dspring.profiles.active=dev -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/export/Logs/crowssh-server -Xlog:gc*:file=/export/Logs/crowssh-server/gc-crowssh-server.log:time,uptime,level,tags</java_jvm>
         <profileActive>dev</profileActive>
       </properties>
     </profile>
     <profile>
       <id>test</id>
       <properties>
-        <java_jvm>-Xms1G -Xmx1G -server  -XX:MaxPermSize=256M -Xss256K -Dspring.profiles.active=test -XX:+DisableExplicitGC -XX:+UseG1GC  -XX:LargePageSizeInBytes=128m -XX:+UseFastAccessorMethods -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/export/Logs/ai-agent-scaffold-boot -Xloggc:/export/Logs/ai-agent-scaffold-boot/gc-ai-agent-scaffold-boot.log -XX:+PrintGCDetails -XX:+PrintGCDateStamps</java_jvm>
+        <java_jvm>-Xms1G -Xmx1G -XX:MaxMetaspaceSize=256M -Xss256K -Dspring.profiles.active=test -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/export/Logs/crowssh-server -Xlog:gc*:file=/export/Logs/crowssh-server/gc-crowssh-server.log:time,uptime,level,tags</java_jvm>
         <profileActive>test</profileActive>
       </properties>
     </profile>
     <profile>
       <id>prod</id>
       <properties>
-        <java_jvm>-Xms6G -Xmx6G -server  -XX:MaxPermSize=256M -Xss256K -Dspring.profiles.active=prod -XX:+DisableExplicitGC -XX:+UseG1GC  -XX:LargePageSizeInBytes=128m -XX:+UseFastAccessorMethods -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/export/Logs/fq-mall-activity-app -Xloggc:/export/Logs/ai-agent-scaffold-boot/gc-ai-agent-scaffold-boot.log -XX:+PrintGCDetails -XX:+PrintGCDateStamps</java_jvm>
+        <java_jvm>-Xms6G -Xmx6G -XX:MaxMetaspaceSize=256M -Xss256K -Dspring.profiles.active=prod -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/export/Logs/crowssh-server -Xlog:gc*:file=/export/Logs/crowssh-server/gc-crowssh-server.log:time,uptime,level,tags</java_jvm>
         <profileActive>prod</profileActive>
       </properties>
     </profile>

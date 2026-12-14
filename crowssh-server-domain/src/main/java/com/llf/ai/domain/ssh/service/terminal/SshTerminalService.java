@@ -219,7 +219,6 @@ public class SshTerminalService implements ISshTerminalService, ITerminalSession
             throw new IllegalArgumentException("终端会话不存在或已关闭");
         }
         String output = terminalSessionService.read(sessionId);
-        // 客户端仍在读取或 WebSocket 心跳正常，说明终端会话仍被使用。
         entity.touch(LocalDateTime.now(clock));
         return output;
     }
@@ -232,6 +231,30 @@ public class SshTerminalService implements ISshTerminalService, ITerminalSession
         }
         terminalSessionService.write(sessionId, input);
         entity.touch(LocalDateTime.now(clock));
+    }
+
+    @Override
+    public void registerOutputListener(String ownerId, String sessionId, Runnable onOutput) {
+        if (onOutput == null) {
+            return;
+        }
+        TerminalSessionEntity entity = getActiveSession(ownerId, sessionId);
+        if (entity == null) {
+            throw new IllegalArgumentException("终端会话不存在或已关闭");
+        }
+        terminalSessionService.registerOutputListener(sessionId, onOutput);
+    }
+
+    @Override
+    public void unregisterOutputListener(String ownerId, String sessionId, Runnable onOutput) {
+        if (onOutput == null) {
+            return;
+        }
+        TerminalSessionEntity entity = sessionCache.get(sessionId);
+        if (entity == null || !Objects.equals(entity.getOwnerId(), ownerId)) {
+            return;
+        }
+        terminalSessionService.unregisterOutputListener(sessionId, onOutput);
     }
 
     private TerminalSessionEntity getActiveSession(String ownerId, String sessionId) {

@@ -41,17 +41,21 @@ public final class PinnedMysqlSocketFactory extends StandardSocketFactory {
 
     @Override
     protected Socket createSocket(PropertySet properties) {
-        synchronized (route) {
-            if (!route.active) throw new IllegalStateException("数据库拨号租约无效");
+        Route currentRoute = this.route;
+        if (currentRoute == null) throw new IllegalStateException("数据库拨号租约无效");
+        synchronized (currentRoute) {
+            if (!currentRoute.active) throw new IllegalStateException("数据库拨号租约无效");
             DbPhysicalConnectionQuota.Lease socketPermit = permit;
-            Route socketRoute = route;
             Socket socket = new Socket() {
                 @Override public synchronized void close() throws IOException {
                     try { super.close(); }
-                    finally { socketPermit.close(); socketRoute.sockets.remove(this); }
+                    finally {
+                        if (socketPermit != null) socketPermit.close();
+                        currentRoute.sockets.remove(this);
+                    }
                 }
             };
-            route.sockets.add(socket);
+            currentRoute.sockets.add(socket);
             return socket;
         }
     }
@@ -77,7 +81,7 @@ public final class PinnedMysqlSocketFactory extends StandardSocketFactory {
             return super.connect(route.address, route.port, properties, loginTimeout);
         } catch (IOException | RuntimeException e) {
             if (rawSocket != null) try { rawSocket.close(); } catch (IOException ignored) { }
-            permit.close();
+            if (permit != null) permit.close();
             throw e;
         }
     }

@@ -11,7 +11,7 @@ ai:
           module:
             ai-api:
               base-url: https://api.deepseek.com
-              api-key: ${CROWSSH_BOOTSTRAP_AI_API_KEY}
+              api-key: ${CROWSSH_BOOTSTRAP_AI_API_KEY:runtime-only}
               completions-path: v1/chat/completions
               embeddings-path: v1/embeddings
             chat-model:

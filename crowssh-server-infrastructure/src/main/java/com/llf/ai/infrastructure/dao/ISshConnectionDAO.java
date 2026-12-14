@@ -45,6 +45,11 @@ public interface ISshConnectionDAO extends BaseMapper<SshConnectionPO> {
      * @return 影响行数
      */
     default int delete(String ownerId, String connectionId) {
+        update(Wrappers.lambdaUpdate(SshConnectionPO.class)
+                .set(SshConnectionPO::getPassword, null)
+                .set(SshConnectionPO::getPrivateKey, null)
+                .eq(SshConnectionPO::getUserId, ownerId)
+                .eq(SshConnectionPO::getConnectionId, connectionId));
         return delete(Wrappers.<SshConnectionPO>lambdaQuery()
                 .eq(SshConnectionPO::getUserId, ownerId)
                 .eq(SshConnectionPO::getConnectionId, connectionId));

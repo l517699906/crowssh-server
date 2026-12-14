@@ -172,23 +172,25 @@ public class MilestoneTracker {
      * @return 里程碑列表（按时间正序），无数据时返回空列表
      */
     public List<MilestoneVO> getRecent(String sessionId, int limit) {
-        // DB 优先查询：重启后从 DB 恢复里程碑数据，保证持久化不丢失。
-        try {
-            List<MilestoneVO> recentMilestones = chatHistoryRepository.getRecentMilestones(sessionId, limit);
-            if (recentMilestones != null && !recentMilestones.isEmpty()) {
-                // DB 查询返回的是倒序，这里转为正序返回
-                List<MilestoneVO> reversed = new ArrayList<>(recentMilestones);
-                Collections.reverse(reversed);
-                return reversed;
-            }
-        } catch (Exception e) {
-            log.error("获取近期里程碑失败 sessionId={}", sessionId, e);
-        }
-
-        // DB 查询失败或无数据时降级到内存缓存
         if (sessionId == null || limit <= 0) {
             return List.of();
         }
+        // DB 优先查询：重启后从 DB 恢复里程碑数据，保证持久化不丢失。
+        if (chatHistoryRepository != null) {
+            try {
+                List<MilestoneVO> recentMilestones = chatHistoryRepository.getRecentMilestones(sessionId, limit);
+                if (recentMilestones != null && !recentMilestones.isEmpty()) {
+                    // DB 查询返回的是倒序，这里转为正序返回
+                    List<MilestoneVO> reversed = new ArrayList<>(recentMilestones);
+                    Collections.reverse(reversed);
+                    return reversed;
+                }
+            } catch (Exception e) {
+                log.error("获取近期里程碑失败 sessionId={}", sessionId, e);
+            }
+        }
+
+        // DB 查询失败或无数据时降级到内存缓存
         LinkedList<MilestoneVO> list = milestones.get(sessionId);
         if (list == null) {
             return List.of();

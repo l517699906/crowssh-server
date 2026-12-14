@@ -125,6 +125,9 @@ public class ReActStreamEventPublisher {
     }
 
     private java.util.Map<String, Object> databasePreview(ToolExecutionEvent event) {
+        if (event.getResult() == null) {
+            return java.util.Map.of();
+        }
         // 领域事件已经经过 AI 输出策略；客户端卡片另限制为 20 行，不修改入模副本。
         java.util.Map<String, Object> preview = objectMapper.convertValue(event.getResult(),
                 new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() { });

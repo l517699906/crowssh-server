@@ -76,17 +76,33 @@ public class ServerMonitorPort implements IServerMonitorPort {
             """;
 
     private final SshSessionPort sshSessionPort;
+    private final java.util.concurrent.ExecutorService readerPool;
 
     public ServerMonitorPort(SshSessionPort sshSessionPort) {
         this.sshSessionPort = sshSessionPort;
+        java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
+        this.readerPool = new java.util.concurrent.ThreadPoolExecutor(
+                0, 16, 60L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.SynchronousQueue<>(),
+                runnable -> {
+                    Thread t = new Thread(runnable, "server-monitor-reader-" + seq.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        readerPool.shutdownNow();
     }
 
     @Override
     public ServerMonitorSnapshotEntity collectSnapshot(String connectionId) {
         Session session = null;
         Session.Command command = null;
-        Thread stdoutReader = null;
-        Thread stderrReader = null;
+        java.util.concurrent.Future<?> stdoutReader = null;
+        java.util.concurrent.Future<?> stderrReader = null;
         BoundedOutput stdout = new BoundedOutput(MAX_OUTPUT_BYTES);
         BoundedOutput stderr = new BoundedOutput(MAX_OUTPUT_BYTES);
         try {
@@ -428,12 +444,12 @@ public class ServerMonitorPort implements IServerMonitorPort {
         return new ServerMonitorUnavailableException(message);
     }
 
-    private Thread startReader(
+    private java.util.concurrent.Future<?> startReader(
             InputStream input,
             BoundedOutput output,
             String streamName,
             String connectionId) {
-        Thread reader = new Thread(() -> {
+        return readerPool.submit(() -> {
             byte[] buffer = new byte[4096];
             try {
                 int length;
@@ -444,23 +460,20 @@ public class ServerMonitorPort implements IServerMonitorPort {
                 log.debug("读取监控{}失败 connectionId={} reason={}",
                         streamName, connectionId, exception.getMessage());
             }
-        }, "server-monitor-" + streamName + "-" + connectionId);
-        reader.setDaemon(true);
-        reader.start();
-        return reader;
+        });
     }
 
-    private void joinReaders(Thread stdoutReader, Thread stderrReader) {
+    private void joinReaders(java.util.concurrent.Future<?> stdoutReader, java.util.concurrent.Future<?> stderrReader) {
         long deadline = System.currentTimeMillis() + OUTPUT_DRAIN_TIMEOUT_MS;
         joinReader(stdoutReader, deadline);
         joinReader(stderrReader, deadline);
     }
 
-    private void joinReader(Thread reader) {
+    private void joinReader(java.util.concurrent.Future<?> reader) {
         joinReader(reader, System.currentTimeMillis() + OUTPUT_DRAIN_TIMEOUT_MS);
     }
 
-    private void joinReader(Thread reader, long deadline) {
+    private void joinReader(java.util.concurrent.Future<?> reader, long deadline) {
         if (reader == null) {
             return;
         }
@@ -469,9 +482,10 @@ public class ServerMonitorPort implements IServerMonitorPort {
             return;
         }
         try {
-            reader.join(remaining);
-        } catch (InterruptedException exception) {
+            reader.get(remaining, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException ignored) {
         }
     }
 

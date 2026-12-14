@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * ReAct 循环决策节点
@@ -157,30 +158,21 @@ public class LoopDecisionNode extends AbstractAIAgentReActSupport {
     //  辅助方法
     // ═══════════════════════════════════════════════════════════════
 
+    private static final Pattern FINISH_DSL_PATTERN = Pattern.compile("(?m)^\\s*finish\\s*\\(");
+    private static final Pattern FINISH_JSON_PATTERN = Pattern.compile(
+            "(?s)^\\s*\\{\\s*\"action\"\\s*:\\s*\"finish\".*\\}\\s*$");
+    private static final Pattern FINISH_TAG_PATTERN = Pattern.compile(
+            "(?is)^\\s*<answer>\\s*finish\\b.*</answer>\\s*$");
+
     /**
      * 检查是否包含终止指令
-     * 参考 WaLiCode streamingAgent.ts 的终止条件判断
+     * 仅匹配独立成行或独立结构化的 finish 指令，避免误伤常规说明文本或代码片段。
      */
     private boolean containsFinishCommand(String content) {
         if (content == null || content.isBlank()) return false;
-
-        String lower = content.toLowerCase();
-
-        // DSL 风格: finish(message=...)
-        if (lower.contains("finish(") || lower.contains("finish (")) {
-            return true;
-        }
-
-        // JSON 风格: {"action": "finish"}
-        if (lower.contains("\"action\"") && lower.contains("\"finish\"")) {
-            return true;
-        }
-
-        // 标签风格: <answer>finish(...)</answer>
-        if (lower.contains("<answer>") && lower.contains("finish")) {
-            return true;
-        }
-
-        return false;
+        String trimmed = content.trim();
+        return FINISH_DSL_PATTERN.matcher(trimmed).find()
+                || FINISH_JSON_PATTERN.matcher(trimmed).matches()
+                || FINISH_TAG_PATTERN.matcher(trimmed).matches();
     }
 }

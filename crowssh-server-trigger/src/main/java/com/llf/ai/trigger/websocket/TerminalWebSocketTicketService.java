@@ -19,6 +19,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public class TerminalWebSocketTicketService {
 
     static final long TICKET_TTL_MILLIS = 30_000L;
+    static final int MAX_TICKETS_PER_OWNER = 20;
+    static final int MAX_TOTAL_TICKETS = 10_000;
 
     private static final Logger DIAGNOSTIC =
             LoggerFactory.getLogger("CROWSSH_TERMINAL_DIAGNOSTIC");
@@ -50,6 +52,15 @@ public class TerminalWebSocketTicketService {
         }
 
         evictExpired();
+        long ownerActive = tickets.values().stream()
+                .filter(grant -> grant.ownerId().equals(ownerId))
+                .count();
+        if (ownerActive >= MAX_TICKETS_PER_OWNER) {
+            throw new IllegalStateException("终端连接票据请求过于频繁，请稍后重试");
+        }
+        if (tickets.size() >= MAX_TOTAL_TICKETS) {
+            throw new IllegalStateException("系统终端连接票据已达上限，请稍后重试");
+        }
         String token = newToken();
         long expiresAt = clock.millis() + TICKET_TTL_MILLIS;
         tickets.put(token, new TicketGrant(ownerId, sessionId, resumeAfter, expiresAt));

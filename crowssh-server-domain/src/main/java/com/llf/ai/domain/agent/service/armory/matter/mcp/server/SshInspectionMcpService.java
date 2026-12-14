@@ -45,7 +45,7 @@ public class SshInspectionMcpService {
                 printf '%s\\n' '=== filesystems ==='
                 df -hP 2>/dev/null || df -h
                 """;
-        return sshExecuteAdkTool.executeCommand(command);
+        return sshExecuteAdkTool.executeCommandQuiet(command);
     }
 
     @Tool(description = "检查当前绑定 SSH 主机上的 systemd 服务状态并读取最近日志；服务名和日志行数受限，只读")
@@ -66,7 +66,7 @@ public class SshInspectionMcpService {
                     + "if [ \"$properties_status\" -ne 0 ]; then exit \"$properties_status\"; fi; "
                     + "if [ \"$status_status\" -ne 0 ]; then exit \"$status_status\"; fi; "
                     + "exit \"$journal_status\"";
-            return sshExecuteAdkTool.executeCommand(command);
+            return sshExecuteAdkTool.executeCommandQuiet(command);
         } catch (IllegalArgumentException e) {
             return failure(e.getMessage());
         }
@@ -91,7 +91,7 @@ public class SshInspectionMcpService {
                     + "if command -v ss >/dev/null 2>&1; then ss -lntup 2>&1 | " + lineFilter + "; "
                     + "elif command -v netstat >/dev/null 2>&1; then netstat -an 2>&1 | " + lineFilter + "; "
                     + "else echo 'ss and netstat are unavailable'; exit 127; fi";
-            return sshExecuteAdkTool.executeCommand(command);
+            return sshExecuteAdkTool.executeCommandQuiet(command);
         } catch (IllegalArgumentException e) {
             return failure(e.getMessage());
         }
@@ -113,7 +113,7 @@ public class SshInspectionMcpService {
                     + " || { echo 'path does not exist'; exit 2; }; "
                     + "printf '%s\\n' '=== disk-space ==='; df -hP " + quotedPath + " 2>&1; "
                     + "printf '%s\\n' '=== inode-usage ==='; df -iP " + quotedPath + " 2>&1 || true";
-            return sshExecuteAdkTool.executeCommand(command);
+            return sshExecuteAdkTool.executeCommandQuiet(command);
         } catch (IllegalArgumentException e) {
             return failure(e.getMessage());
         }

@@ -6,9 +6,11 @@ import com.llf.ai.domain.db.adapter.port.IDbSessionPort;
 import com.llf.ai.domain.db.adapter.port.IDbTunnelPort;
 import com.llf.ai.domain.db.model.entity.DbConnectionEntity;
 import com.llf.ai.domain.db.model.entity.DbQueryResultEntity;
+import com.llf.ai.domain.db.model.valobj.MysqlIdentifiers;
 import com.llf.ai.domain.db.model.valobj.SslModeEnum;
 import com.llf.ai.infrastructure.security.DbOutboundPolicy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -29,6 +31,9 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Component
@@ -40,6 +45,7 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
     private final IDbTunnelPort tunnelPort;
     private final int maxCellBytes;
     private final int maxResultBytes;
+    private final boolean eagerCapabilityProbe;
     private final java.util.concurrent.ScheduledExecutorService deadlines = java.util.concurrent.Executors.newScheduledThreadPool(2, task -> {
         Thread thread = new Thread(task, "db-deadline"); thread.setDaemon(true); return thread;
     });
@@ -74,17 +80,33 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
             IDbTunnelPort tunnelPort,
             @Value("${crowssh.db.query.max-cell-bytes:65536}") int maxCellBytes,
             @Value("${crowssh.db.query.max-result-bytes:8388608}") int maxResultBytes) {
+        this(urlFactory, passwordEncryptor, outboundPolicy, tunnelPort, maxCellBytes, maxResultBytes, false);
+    }
+
+    @Autowired
+    public MysqlSessionPort(
+            JdbcUrlFactory urlFactory,
+            com.llf.ai.infrastructure.security.PasswordEncryptor passwordEncryptor,
+            DbOutboundPolicy outboundPolicy,
+            IDbTunnelPort tunnelPort,
+            @Value("${crowssh.db.query.max-cell-bytes:65536}") int maxCellBytes,
+            @Value("${crowssh.db.query.max-result-bytes:8388608}") int maxResultBytes,
+            @Value("${crowssh.db.session.eager-capability-probe:false}") boolean eagerCapabilityProbe) {
         this.urlFactory = urlFactory;
         this.passwordEncryptor = passwordEncryptor;
         this.outboundPolicy = outboundPolicy;
         this.tunnelPort = tunnelPort;
         this.maxCellBytes = maxCellBytes;
         this.maxResultBytes = maxResultBytes;
+        this.eagerCapabilityProbe = eagerCapabilityProbe;
     }
 
     @Override
     public OpenedSession open(DbConnectionEntity configuration) {
         var opened = open(configuration, DbPhysicalConnectionQuota.Kind.DATA);
+        if (!eagerCapabilityProbe) {
+            return opened;
+        }
         try {
             var probe = probeCapabilities(opened.handleId());
             if (!probe.reusable()) throw new IllegalStateException("数据库能力探测后连接不可复用");
@@ -129,28 +151,36 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
             spec.properties().remove("password");
             connection.setAutoCommit(true);
             // 控制台与AI均固定解析相关模式，不能让服务器ANSI/反斜杠设置改变已校验SQL的含义。
+            String observedTimeZone = "UNKNOWN";
+            String observedDatabase = configuration.getDefaultDatabase();
             try (Statement baseline = connection.createStatement()) {
                 baseline.setQueryTimeout(10);
                 baseline.execute("SET SESSION sql_mode='" + SQL_MODE_BASELINE + "'");
-                try (ResultSet mode = baseline.executeQuery("SELECT @@SESSION.sql_mode")) {
+                try (ResultSet mode = baseline.executeQuery(
+                        "SELECT @@SESSION.sql_mode, @@session.time_zone, DATABASE()")) {
                     if (!mode.next() || !matchesSqlModeBaseline(mode.getString(1))) {
                         throw new SQLException("数据库 SQL 模式未满足解析基线");
                     }
+                    String tz = mode.getString(2);
+                    if (tz != null && !tz.isBlank()) observedTimeZone = limit(tz, 64);
+                    String db = mode.getString(3);
+                    if (db != null && !db.isBlank()) observedDatabase = db;
                 }
             }
             ManagedConnection managed = new ManagedConnection(
                     "dbh_" + UUID.randomUUID(), connection, lease,
-                    configuration.getDefaultDatabase(), configuration.getSslMode(),
+                    observedDatabase, configuration.getSslMode(),
                     configuration.getTlsServerName(), spec);
             try (Statement probe = connection.createStatement(); ResultSet rows = probe.executeQuery("SELECT @@performance_schema")) {
                 if (rows.next()) managed.performanceSchemaEnabled = rows.getBoolean(1);
             } catch (SQLException ignored) {
                 // 单项诊断探测失败不阻止普通数据库连接。
             }
+            boolean tlsEncrypted = configuration.getSslMode() != SslModeEnum.DISABLED && isTlsEncrypted(connection);
             OpenedSession opened = new OpenedSession(managed.handleId, currentDatabase(managed),
-                    safeAutoCommit(connection), transactionState(connection), sessionTimeZone(connection),
+                    safeAutoCommit(connection), transactionState(connection), observedTimeZone,
                     connection.getMetaData().getDatabaseProductVersion(),
-                    isTlsEncrypted(connection), isTlsIdentityVerified(configuration));
+                    tlsEncrypted, isTlsIdentityVerified(configuration));
             synchronized (lifecycle) {
                 if (shuttingDown) throw new IllegalStateException("数据库服务正在关闭");
                 connections.put(managed.handleId, managed);
@@ -177,16 +207,22 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
         Object closeDeadlineLock = new Object();
         var closeCompleted = new java.util.concurrent.atomic.AtomicBoolean();
         ManagedConnection managed;
-        java.util.concurrent.ScheduledFuture<?> closeDeadline;
+        ScheduledFuture<?> closeDeadline = null;
         synchronized (lifecycle) {
             managed = connections.remove(handleId);
             if (managed == null) return;
-            closeDeadline = deadlines.schedule(() -> {
-                synchronized (closeDeadlineLock) {
-                    if (!closeCompleted.get()) PinnedMysqlSocketFactory.abort(
-                            managed.spec.properties().getProperty(PinnedMysqlSocketFactory.ROUTE_PROPERTY));
+            if (!deadlines.isShutdown()) {
+                try {
+                    closeDeadline = deadlines.schedule(() -> {
+                        synchronized (closeDeadlineLock) {
+                            if (!closeCompleted.get()) PinnedMysqlSocketFactory.abort(
+                                    managed.spec.properties().getProperty(PinnedMysqlSocketFactory.ROUTE_PROPERTY));
+                        }
+                    }, 5, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException ignored) {
+                    // executor shutting down; close proceeds synchronously
                 }
-            }, 5, java.util.concurrent.TimeUnit.SECONDS);
+            }
         }
         try {
             managed.statements.values().forEach(this::closeQuietly);
@@ -202,7 +238,10 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
                 try { managed.spec.cleanup(); }
                 finally { if (managed.lease != null) tunnelPort.release(managed.lease.leaseId()); }
             } finally {
-                synchronized (closeDeadlineLock) { closeCompleted.set(true); closeDeadline.cancel(false); }
+                synchronized (closeDeadlineLock) {
+                    closeCompleted.set(true);
+                    if (closeDeadline != null) closeDeadline.cancel(false);
+                }
             }
         }
     }
@@ -210,7 +249,7 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
     @Override
     public DbQueryResultEntity execute(String handleId, String executionId, String sql,
                                        int maxRows, int queryTimeoutSeconds, boolean autoCommit) {
-        return executeInternal(handleId, executionId, sql, null, maxRows, queryTimeoutSeconds);
+        return executeInternal(handleId, executionId, sql, null, maxRows, queryTimeoutSeconds, true);
     }
 
     @Override
@@ -218,14 +257,14 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
         // 固定双引号/反斜杠及聚合语义，与服务端解析策略一致，不继承控制台设置。
         DbQueryResultEntity configured = executeInternal(handleId, "baseline_" + UUID.randomUUID(),
                 "SET SESSION sql_mode='" + SQL_MODE_BASELINE + "', time_zone='+00:00', autocommit=1, transaction_read_only=1",
-                null, 1, 10);
+                null, 1, 10, false);
         if (configured.getSafeError() != null || !configured.isSessionReusable()
                 || !configured.isAutoCommit() || !"IDLE".equals(configured.getTransactionState())) {
             throw new IllegalStateException("无法初始化数据库 AI 会话基线");
         }
         DbQueryResultEntity verified = executeInternal(handleId, "baseline_check_" + UUID.randomUUID(),
                 "SELECT @@SESSION.sql_mode, @@SESSION.time_zone, @@SESSION.autocommit, @@SESSION.transaction_read_only",
-                null, 1, 10);
+                null, 1, 10, false);
         if (verified.getSafeError() != null || !verified.isSessionReusable() || verified.getRows().size() != 1
                 || verified.getRows().get(0).size() != 4) throw new IllegalStateException("无法验证数据库 AI 会话基线");
         List<String> values = verified.getRows().get(0);
@@ -240,14 +279,14 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
     public DbQueryResultEntity executeApprovedAiWrite(String handleId, String executionId, String sql,
                                                       int maxRows, int queryTimeoutSeconds) {
         DbQueryResultEntity unlocked = executeInternal(handleId, "write_unlock_" + UUID.randomUUID(),
-                "SET SESSION transaction_read_only=0", null, 1, 10);
+                "SET SESSION transaction_read_only=0", null, 1, 10, false);
         if (unlocked.getSafeError() != null || !unlocked.isSessionReusable()) {
             unlocked.setSessionReusable(false);
             return unlocked;
         }
-        DbQueryResultEntity result = executeInternal(handleId, executionId, sql, null, maxRows, queryTimeoutSeconds);
+        DbQueryResultEntity result = executeInternal(handleId, executionId, sql, null, maxRows, queryTimeoutSeconds, true);
         DbQueryResultEntity relocked = executeInternal(handleId, "write_relock_" + UUID.randomUUID(),
-                "SET SESSION transaction_read_only=1", null, 1, 10);
+                "SET SESSION transaction_read_only=1", null, 1, 10, false);
         // 无法恢复只读的连接不能再交给后续 AI 语句复用。
         if (relocked.getSafeError() != null || !relocked.isSessionReusable()) result.setSessionReusable(false);
         return result;
@@ -259,19 +298,14 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
     }
 
     private DbQueryResultEntity executeInternal(String handleId, String executionId, String sql,
-            List<String> parameters, int maxRows, int queryTimeoutSeconds) {
+            List<String> parameters, int maxRows, int queryTimeoutSeconds, boolean trackSessionState) {
         ManagedConnection managed = requireHandle(handleId);
         Statement statement = null;
         long started = System.currentTimeMillis();
         Object deadlineLock = new Object();
         java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean();
-        var deadline = deadlines.schedule(() -> {
-            synchronized (deadlineLock) {
-                if (!completed.get()) PinnedMysqlSocketFactory.abort(
-                        managed.spec.properties().getProperty(PinnedMysqlSocketFactory.ROUTE_PROPERTY));
-            }
-        },
-                Math.max(1, Math.min(queryTimeoutSeconds, 150)), java.util.concurrent.TimeUnit.SECONDS);
+        ScheduledFuture<?> deadline = scheduleAbort(managed, deadlineLock, completed,
+                Math.max(1, Math.min(queryTimeoutSeconds, 150)));
         try {
             if (parameters == null) {
                 statement = managed.connection.createStatement();
@@ -280,7 +314,9 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
                 statement = prepared;
                 for (int i = 0; i < parameters.size(); i++) prepared.setString(i + 1, parameters.get(i));
             }
-            statement.setFetchSize(Integer.MIN_VALUE);
+            if (maxRows > 500) {
+                statement.setFetchSize(Integer.MIN_VALUE);
+            }
             statement.setMaxRows(Math.min(maxRows, 5000) + 1);
             synchronized (managed.cancelLock) {
                 if (managed.cancelled.remove(executionId)) {
@@ -292,17 +328,20 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
             DbQueryResultEntity result;
             if (hasResult) {
                 try (ResultSet rows = statement.getResultSet()) {
-                    result = readRows(rows, null, maxRows, started, managed.connection);
+                    result = readRows(rows, trackSessionState && maxRows <= 500 ? statement.getWarnings() : null,
+                            maxRows, started, managed.connection);
                 }
-                // 流式结果的 JDBC warning 链可能为空；在状态查询覆盖诊断区前读取有界警告码。
-                try (Statement warningQuery = managed.connection.createStatement()) {
-                    // 必须与主语句的 maxRows 一致：不同取值会让驱动先发送 SET SQL_SELECT_LIMIT，从而清空诊断区。
-                    warningQuery.setMaxRows(Math.min(maxRows, 5000) + 1);
-                    List<String> safeWarnings = new ArrayList<>();
-                    try (ResultSet warningRows = warningQuery.executeQuery("SHOW WARNINGS LIMIT 20")) {
-                        while (warningRows.next()) safeWarnings.add("数据库警告 code=" + warningRows.getInt(2));
+                if (trackSessionState && maxRows > 500) {
+                    // 流式结果的 JDBC warning 链可能为空；在状态查询覆盖诊断区前读取有界警告码。
+                    try (Statement warningQuery = managed.connection.createStatement()) {
+                        // 必须与主语句的 maxRows 一致：不同取值会让驱动先发送 SET SQL_SELECT_LIMIT，从而清空诊断区。
+                        warningQuery.setMaxRows(Math.min(maxRows, 5000) + 1);
+                        List<String> safeWarnings = new ArrayList<>();
+                        try (ResultSet warningRows = warningQuery.executeQuery("SHOW WARNINGS LIMIT 20")) {
+                            while (warningRows.next()) safeWarnings.add("数据库警告 code=" + warningRows.getInt(2));
+                        }
+                        result.setWarnings(safeWarnings);
                     }
-                    result.setWarnings(safeWarnings);
                 }
             } else {
                 result = updateResult(statement.getLargeUpdateCount(), statement.getWarnings(), started, managed.connection);
@@ -312,14 +351,18 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
                 result.setTruncated(true);
                 result.getTruncationReasons().add("MULTI_RESULT_REJECTED");
             }
-            // 查询服务器实际会话状态，包含带注释 USE 和 SET 的执行效果。
-            try (Statement stateQuery = managed.connection.createStatement();
-                 ResultSet stateRows = stateQuery.executeQuery("SELECT DATABASE(), @@session.time_zone")) {
-                if (stateRows.next()) {
-                    managed.currentDatabase = stateRows.getString(1);
-                    result.setCurrentDatabase(managed.currentDatabase);
-                    result.setSessionTimeZone(stateRows.getString(2));
-                } else result.setSessionReusable(false);
+            if (trackSessionState) {
+                // 查询服务器实际会话状态，包含带注释 USE 和 SET 的执行效果。
+                try (Statement stateQuery = managed.connection.createStatement();
+                     ResultSet stateRows = stateQuery.executeQuery("SELECT DATABASE(), @@session.time_zone")) {
+                    if (stateRows.next()) {
+                        managed.currentDatabase = stateRows.getString(1);
+                        result.setCurrentDatabase(managed.currentDatabase);
+                        result.setSessionTimeZone(stateRows.getString(2));
+                    } else result.setSessionReusable(false);
+                }
+            } else {
+                result.setCurrentDatabase(managed.currentDatabase);
             }
             result.setAutoCommit(safeAutoCommit(managed.connection));
             result.setTransactionState(transactionState(managed.connection));
@@ -346,7 +389,7 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
             // 等待已启动的截止回调结束，再允许领域释放 lane，避免迟到关闭影响下一条语句。
             synchronized (deadlineLock) {
                 completed.set(true);
-                deadline.cancel(false);
+                if (deadline != null) deadline.cancel(false);
             }
         }
     }
@@ -408,12 +451,10 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
 
     @Override
     public void selectDatabase(String handleId, String database) {
-        if (database == null || !database.matches("[A-Za-z_][A-Za-z0-9_$]{0,63}")) {
-            throw new IllegalArgumentException("数据库标识符不合法");
-        }
+        String quoted = MysqlIdentifiers.quote(database, "数据库");
         ManagedConnection managed = requireHandle(handleId);
         try (Statement statement = managed.connection.createStatement()) {
-            statement.execute("USE `" + database + "`");
+            statement.execute("USE " + quoted);
             managed.currentDatabase = database;
         } catch (SQLException e) {
             throw new IllegalStateException(safeConnectionMessage(e), e);
@@ -435,7 +476,7 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
                     .sessionReusable(isOpen(managed.connection)).build();
         }
         var query = MysqlInspectionQueries.create(request);
-        var result = executeInternal(handleId, executionId, query.sql(), query.parameters(), maxRows, timeoutSeconds);
+        var result = executeInternal(handleId, executionId, query.sql(), query.parameters(), maxRows, timeoutSeconds, false);
         if (request.operation() == com.llf.ai.domain.db.model.valobj.DbInspectionRequest.Operation.EXPLAIN) {
             result = MysqlExplainProjection.project(result, maxRows);
         }
@@ -597,6 +638,87 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
         return values;
     }
 
+    @FunctionalInterface
+    interface SqlConnectionCallback<T> {
+        T apply(Connection connection) throws SQLException;
+    }
+
+    <T> T withManagedConnection(String handleId, String executionId, int timeoutSeconds,
+                                SqlConnectionCallback<T> callback) throws SQLException {
+        ManagedConnection managed = requireHandle(handleId);
+        Object deadlineLock = new Object();
+        java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean();
+        ScheduledFuture<?> deadline = scheduleAbort(managed, deadlineLock, completed,
+                Math.max(1, Math.min(timeoutSeconds, 150)));
+        try {
+            synchronized (managed.cancelLock) {
+                if (executionId != null && managed.cancelled.remove(executionId)) {
+                    throw new SQLException("执行已取消", "70100", 1317);
+                }
+            }
+            return callback.apply(managed.connection);
+        } finally {
+            synchronized (deadlineLock) {
+                completed.set(true);
+                if (deadline != null) deadline.cancel(false);
+            }
+        }
+    }
+
+    int getMaxCellBytes() {
+        return maxCellBytes;
+    }
+
+    int getMaxResultBytes() {
+        return maxResultBytes;
+    }
+
+    String formatCellValue(ResultSet resultSet, int columnIndex, int jdbcType, List<String> truncationReasons) throws SQLException {
+        Object cell = switch (jdbcType) {
+            case java.sql.Types.DATE, java.sql.Types.TIME, java.sql.Types.TIMESTAMP -> resultSet.getString(columnIndex);
+            default -> resultSet.getObject(columnIndex);
+        };
+        String value;
+        if (cell instanceof byte[] binary) {
+            value = binaryPreview(binary, maxCellBytes);
+            if (binary.length > maxCellBytes / 2 && truncationReasons != null
+                    && !truncationReasons.contains("BINARY_LIMIT")) {
+                truncationReasons.add("BINARY_LIMIT");
+            }
+        } else {
+            value = safeCell(cell);
+        }
+        if (value != null) {
+            byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
+            if (encoded.length > maxCellBytes) {
+                int bounded = utf8Boundary(encoded, maxCellBytes);
+                value = new String(encoded, 0, bounded, StandardCharsets.UTF_8);
+                if (truncationReasons != null && !truncationReasons.contains("CELL_LIMIT")) {
+                    truncationReasons.add("CELL_LIMIT");
+                }
+            }
+        }
+        return value;
+    }
+
+    private ScheduledFuture<?> scheduleAbort(ManagedConnection managed, Object deadlineLock,
+                                             java.util.concurrent.atomic.AtomicBoolean completed,
+                                             int seconds) {
+        if (deadlines.isShutdown()) return null;
+        try {
+            return deadlines.schedule(() -> {
+                synchronized (deadlineLock) {
+                    if (!completed.get()) {
+                        PinnedMysqlSocketFactory.abort(
+                                managed.spec.properties().getProperty(PinnedMysqlSocketFactory.ROUTE_PROPERTY));
+                    }
+                }
+            }, seconds, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException ignored) {
+            return null;
+        }
+    }
+
     private ManagedConnection requireHandle(String handleId) {
         ManagedConnection managed = connections.get(handleId);
         if (managed == null) throw new IllegalStateException("数据库物理连接不存在");
@@ -663,7 +785,8 @@ public class MysqlSessionPort implements IDbSessionPort, IDbMetadataPort {
     }
 
     private String safeSqlError(SQLException e) {
-        return "数据库执行失败，请根据 SQLState 和错误码核查";
+        String state = e.getSQLState() == null ? "UNKNOWN" : e.getSQLState();
+        return "数据库执行失败 (SQLState=" + state + ", code=" + e.getErrorCode() + ")，请根据 SQLState 和错误码核查";
     }
 
     private String safeConnectionMessage(Throwable e) {

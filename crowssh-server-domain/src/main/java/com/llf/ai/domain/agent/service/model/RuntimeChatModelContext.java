@@ -23,6 +23,11 @@ final class RuntimeChatModelContext {
         return state == null ? null : state.config;
     }
 
+    static RuntimeModelConnection connection() {
+        State state = CURRENT.get();
+        return state == null ? null : state.connection;
+    }
+
     static ChatModel getOrCreate(ChatModel defaultModel, Supplier<ChatModel> factory) {
         State state = CURRENT.get();
         if (state == null) {
@@ -32,14 +37,18 @@ final class RuntimeChatModelContext {
     }
 
     static void set(RuntimeModelConfig config) {
+        set(config, null);
+    }
+
+    static void set(RuntimeModelConfig config, RuntimeModelConnection connection) {
         clear();
-        CURRENT.set(new State(config));
+        CURRENT.set(new State(config, connection));
     }
 
     static RuntimeChatModelScope install(RuntimeModelConfig config) {
         State previous = CURRENT.get();
         if (config == null) CURRENT.remove();
-        else CURRENT.set(new State(config));
+        else CURRENT.set(new State(config, null));
         return new RuntimeChatModelScope(() -> {
             clear();
             if (previous != null) CURRENT.set(previous);
@@ -66,10 +75,12 @@ final class RuntimeChatModelContext {
 
     private static final class State {
         private final RuntimeModelConfig config;
+        private final RuntimeModelConnection connection;
         private final Map<ChatModel, ChatModel> models = new IdentityHashMap<>();
 
-        private State(RuntimeModelConfig config) {
+        private State(RuntimeModelConfig config, RuntimeModelConnection connection) {
             this.config = config;
+            this.connection = connection;
         }
     }
 }

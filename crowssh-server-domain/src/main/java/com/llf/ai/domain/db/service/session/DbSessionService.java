@@ -297,6 +297,7 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
         String handle = lease.handleId();
         DbSessionEntity session = sessions.get(binding.dbSessionId());
         if (session == null) return;
+        String handleToClose = null;
         synchronized (session) {
             if (!Objects.equals(session.getOwnerId(), binding.ownerId())
                     || session.getSessionGeneration() != binding.sessionGeneration()
@@ -306,7 +307,13 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
                 session.setAiLaneStatus(reusable ? DbLaneStatusEnum.READY : DbLaneStatusEnum.BROKEN);
             }
             session.setLastActiveAt(now());
-            if (!reusable) { closeHandle(handle); session.setAiHandleId(null); }
+            if (!reusable) {
+                handleToClose = handle;
+                session.setAiHandleId(null);
+            }
+        }
+        if (handleToClose != null) {
+            closeHandle(handleToClose);
         }
     }
 
@@ -566,6 +573,7 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
                         if (!reusable) session.setLifecycleStatus(DbSessionStatusEnum.BROKEN);
                     }
                     session.setLastActiveAt(now());
+                    session.notifyAll();
                 }
             }
         }
@@ -846,6 +854,7 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
                 session.setConsoleLaneStatus(DbLaneStatusEnum.READY);
             }
             session.setLastActiveAt(now());
+            session.notifyAll();
             return copyExecution(execution);
         }
     }
@@ -885,13 +894,80 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
         }
     }
 
+    public record ConsoleTableContext(
+            String handleId,
+            String currentDatabase,
+            int maxRows,
+            int timeoutSeconds,
+            long sessionGeneration
+    ) { }
+
+    /**
+     * 供 HexHub 式表格浏览与编辑复用控制台物理连接：
+     * 并发点击单表同时拉取 structure / rows / ddl 时进行有界等待排队，避免瞬态 DB_SESSION_BUSY，且不在会话锁内执行网络 I/O。
+     */
+    public <T> T executeConsoleTableOperation(String ownerId, String dbSessionId, long waitMillis,
+                                              java.util.function.Function<ConsoleTableContext, T> operation) {
+        DbSessionEntity session = requireSession(ownerId, dbSessionId);
+        final String handle;
+        final ConsoleTableContext context;
+        long deadlineNanos = System.nanoTime() + Math.max(0L, waitMillis) * 1_000_000L;
+        synchronized (session) {
+            while (session.getLifecycleStatus() == DbSessionStatusEnum.READY
+                    && session.getConsoleLaneStatus() == DbLaneStatusEnum.BUSY) {
+                long remainingMillis = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+                if (remainingMillis <= 0) {
+                    throw new DbSessionBusyException("数据库控制台连接正在执行其他操作");
+                }
+                try {
+                    session.wait(remainingMillis);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new DbSessionBusyException("等待控制台连接空闲时被中断");
+                }
+            }
+            checkTransport(session);
+            DbConnectionEntity config = connectionRepository.find(ownerId, session.getConnectionId());
+            if (session.getLifecycleStatus() != DbSessionStatusEnum.READY
+                    || session.getConsoleHandleId() == null
+                    || config == null
+                    || config.getConfigVersion() != session.getConfigVersion()) {
+                throw new IllegalStateException("数据库工作台会话已失效，请重新打开");
+            }
+            session.setConsoleLaneStatus(DbLaneStatusEnum.BUSY);
+            session.setLastActiveAt(now());
+            handle = session.getConsoleHandleId();
+            int maxRows = Math.min(config.getMaxRows(), properties.getQuery().getHardMaxRows());
+            int timeoutSeconds = Math.min(config.getQueryTimeout(), properties.getQuery().getHardQueryTimeoutSeconds());
+            context = new ConsoleTableContext(handle, session.getCurrentDatabase(), maxRows,
+                    timeoutSeconds, session.getSessionGeneration());
+        }
+        boolean reusable = true;
+        try {
+            return operation.apply(context);
+        } catch (RuntimeException error) {
+            reusable = sessionPort.isTransportActive(handle) && sessionPort.state(handle).reusable();
+            throw error;
+        } finally {
+            synchronized (session) {
+                if (session.getLifecycleStatus() == DbSessionStatusEnum.READY) {
+                    session.setConsoleLaneStatus(reusable ? DbLaneStatusEnum.READY : DbLaneStatusEnum.BROKEN);
+                    if (!reusable) {
+                        invalidateSession(session);
+                    }
+                }
+                session.setLastActiveAt(now());
+                session.notifyAll();
+            }
+        }
+    }
+
     @Override
     public DbSessionEntity selectDatabase(String ownerId, String dbSessionId, String database,
                                           long expectedTargetContextVersion) {
         DbSessionEntity session = requireSession(ownerId, dbSessionId);
-        if (database == null || !database.matches("[A-Za-z_][A-Za-z0-9_$]{0,63}")) {
-            throw new IllegalArgumentException("数据库标识符不合法");
-        }
+        com.llf.ai.domain.db.model.valobj.MysqlIdentifiers.requireValid(database, "数据库");
+        final String handle;
         synchronized (session) {
             if (expectedTargetContextVersion != session.getTargetContextVersion()) {
                 throw new IllegalStateException("数据库目标上下文已变化，请刷新后重试");
@@ -899,12 +975,34 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
             if (session.getConsoleLaneStatus() == DbLaneStatusEnum.BUSY) {
                 throw new DbSessionBusyException("数据库控制台连接正在执行其他操作");
             }
-            sessionPort.selectDatabase(session.getConsoleHandleId(), database);
-            session.setCurrentDatabase(database);
-            session.setTargetContextVersion(session.getTargetContextVersion() + 1);
-            session.setConsoleContextVersion(session.getConsoleContextVersion() + 1);
-            session.setLastActiveAt(now());
-            invalidateContextExecutions(session);
+            if (session.getLifecycleStatus() != DbSessionStatusEnum.READY || session.getConsoleHandleId() == null) {
+                throw new IllegalStateException("数据库工作台已失效");
+            }
+            session.setConsoleLaneStatus(DbLaneStatusEnum.BUSY);
+            handle = session.getConsoleHandleId();
+        }
+        boolean switched = false;
+        try {
+            sessionPort.selectDatabase(handle, database);
+            switched = true;
+        } finally {
+            synchronized (session) {
+                if (switched && session.getLifecycleStatus() == DbSessionStatusEnum.READY) {
+                    session.setCurrentDatabase(database);
+                    session.setTargetContextVersion(session.getTargetContextVersion() + 1);
+                    session.setConsoleContextVersion(session.getConsoleContextVersion() + 1);
+                    session.setConsoleLaneStatus(DbLaneStatusEnum.READY);
+                    session.setLastActiveAt(now());
+                    invalidateContextExecutions(session);
+                } else if (!switched && session.getLifecycleStatus() == DbSessionStatusEnum.READY) {
+                    boolean reusable = sessionPort.isTransportActive(handle) && sessionPort.state(handle).reusable();
+                    session.setConsoleLaneStatus(reusable ? DbLaneStatusEnum.READY : DbLaneStatusEnum.BROKEN);
+                    if (!reusable) invalidateSession(session);
+                }
+                session.notifyAll();
+            }
+        }
+        synchronized (session) {
             return snapshot(session);
         }
     }
@@ -961,6 +1059,7 @@ public class DbSessionService implements IDbSessionService, IDbSessionReaper {
             session.setAiLaneStatus(DbLaneStatusEnum.CLOSED);
             session.setLifecycleStatus(DbSessionStatusEnum.CLOSED);
             sessions.remove(dbSessionId, session);
+            session.notifyAll();
         }
     }
 

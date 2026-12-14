@@ -53,6 +53,7 @@ public class SshExecuteAdkTool {
     // 危险命令检测：命中后必须由当前流式会话的用户明确审批。
     private static final DangerousCommandDetector DANGEROUS_COMMAND_DETECTOR =
             new DangerousCommandDetector();
+    private static final ThreadLocal<Boolean> SUPPRESS_EVENT_PUBLISHING = new ThreadLocal<>();
 
     /**
      * 设置当前线程的终端会话 ID（兼容旧接口）
@@ -135,6 +136,28 @@ public class SshExecuteAdkTool {
     public Map<String, Object> executeCommand(
             @Annotations.Schema(name = "command", description = "要执行的完整 Shell 命令；cd、export 等状态不会保留到下一次调用")
             String command) {
+        return executeCommand(command, !Boolean.TRUE.equals(SUPPRESS_EVENT_PUBLISHING.get()));
+    }
+
+    /**
+     * 供同进程 MCP 只读包装工具调用，避免在外层工具事件之外重复发布第二张 executeCommand 卡片。
+     * 通过 ThreadLocal 抑制事件并经由 {@link #executeCommand(String)} 调度，兼容子类/代理覆写。
+     */
+    public Map<String, Object> executeCommandQuiet(String command) {
+        Boolean previous = SUPPRESS_EVENT_PUBLISHING.get();
+        SUPPRESS_EVENT_PUBLISHING.set(Boolean.TRUE);
+        try {
+            return executeCommand(command);
+        } finally {
+            if (previous == null) {
+                SUPPRESS_EVENT_PUBLISHING.remove();
+            } else {
+                SUPPRESS_EVENT_PUBLISHING.set(previous);
+            }
+        }
+    }
+
+    private Map<String, Object> executeCommand(String command, boolean publishEvents) {
         ExecutionBinding binding = currentBinding();
         String ownerId = binding == null ? null : binding.ownerId();
         String terminalSessionId = binding == null ? null : binding.terminalSessionId();
@@ -147,7 +170,7 @@ public class SshExecuteAdkTool {
         }
         String agentSessionId = binding == null ? null : binding.agentSessionId();
         return executeBoundCommand(
-                command, ownerId, terminalSessionId, connectionId, agentSessionId);
+                command, ownerId, terminalSessionId, connectionId, agentSessionId, publishEvents);
     }
 
     public record ExecutionBinding(
@@ -165,6 +188,17 @@ public class SshExecuteAdkTool {
             String connectionId,
             String agentSessionId
     ) {
+        return executeBoundCommand(command, ownerId, terminalSessionId, connectionId, agentSessionId, true);
+    }
+
+    private Map<String, Object> executeBoundCommand(
+            String command,
+            String ownerId,
+            String terminalSessionId,
+            String connectionId,
+            String agentSessionId,
+            boolean publishEvents
+    ) {
 
         String toolCallId = "call_" + UUID.randomUUID();
         long startedAt = System.currentTimeMillis();
@@ -178,17 +212,17 @@ public class SshExecuteAdkTool {
         if (ownerId == null || ownerId.isBlank()) {
             log.warn("[executeCommand] 设备身份为空，拒绝执行命令");
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, "error",
-                    "AI 请求缺少可信设备身份，无法执行 SSH 命令。");
+                    "AI 请求缺少可信设备身份，无法执行 SSH 命令。", publishEvents);
         }
 
         if (terminalSessionId == null || terminalSessionId.isEmpty()) {
             log.warn("[executeCommand] 终端会话ID为空，无法执行命令");
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, "error",
-                    "未绑定 SSH 终端会话。请先打开 SSH 终端连接。");
+                    "未绑定 SSH 终端会话。请先打开 SSH 终端连接。", publishEvents);
         }
         if (safeCommand.isBlank()) {
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, "error",
-                    "命令不能为空。");
+                    "命令不能为空。", publishEvents);
         }
 
         TerminalSessionEntity terminalSession = sshTerminalService.getTerminalSession(
@@ -196,14 +230,14 @@ public class SshExecuteAdkTool {
         if (terminalSession == null || !terminalSession.isActive()) {
             log.warn("[executeCommand] 终端会话不存在: {}", terminalSessionId);
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, "error",
-                    "SSH 终端会话不存在或已关闭: " + terminalSessionId);
+                    "SSH 终端会话不存在或已关闭: " + terminalSessionId, publishEvents);
         }
         if (connectionId == null || connectionId.isBlank()
                 || !connectionId.equals(terminalSession.getConnectionId())) {
             log.warn("[executeCommand] 终端归属校验失败: terminalSessionId={}, expectedConnectionId={}, actualConnectionId={}",
                     terminalSessionId, connectionId, terminalSession.getConnectionId());
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, "error",
-                    "AI 对话绑定的服务器与当前 SSH 终端不一致");
+                    "AI 对话绑定的服务器与当前 SSH 终端不一致", publishEvents);
         }
 
         boolean approvalRequired = DANGEROUS_COMMAND_DETECTOR.isDangerous(safeCommand);
@@ -211,7 +245,7 @@ public class SshExecuteAdkTool {
             log.warn("[executeCommand] 危险命令缺少交互审批通道 sessionId={} terminalSessionId={} commandHash={} commandLength={}",
                     agentSessionId, terminalSessionId, commandHash, safeCommand.length());
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, "error",
-                    "危险命令需要用户审批，但当前请求不支持交互审批，命令未执行。");
+                    "危险命令需要用户审批，但当前请求不支持交互审批，命令未执行。", publishEvents);
         }
 
         CommandApprovalService.ApprovalTicket approvalTicket = null;
@@ -246,16 +280,18 @@ public class SshExecuteAdkTool {
                     commandApprovalService.recordExecutionResult(
                             approvalTicket, status, null, false, 0);
                     return failureResult(
-                            toolCallId, agentSessionId, safeCommand, startedAt, status, message);
+                            toolCallId, agentSessionId, safeCommand, startedAt, status, message, publishEvents);
                 }
                 log.info("危险 SSH 命令执行已批准 sessionId={} commandHash={} commandLength={}",
                         terminalSessionId, commandHash, safeCommand.length());
             }
 
-            ToolExecutionObserverRegistry.publish(
-                    agentSessionId,
-                    ToolExecutionEvent.running(
-                            toolCallId, "executeCommand", arguments, startedAt));
+            if (publishEvents) {
+                ToolExecutionObserverRegistry.publish(
+                        agentSessionId,
+                        ToolExecutionEvent.running(
+                                toolCallId, "executeCommand", arguments, startedAt));
+            }
             SubAgentExecutionScope.checkActiveIfPresent();
             // AI 命令通过隔离执行协议返回真实退出码，避免仅凭输出文本猜测成功与否。
             CommandExecutionResult execution = sshTerminalService.executeCommandWithResult(
@@ -270,7 +306,7 @@ public class SshExecuteAdkTool {
                 }
                 return failureResult(
                         toolCallId, agentSessionId, safeCommand, startedAt, "cancelled",
-                        "命令执行已取消。");
+                        "命令执行已取消。", publishEvents);
             }
 
             log.info("SSH 命令执行完成: commandHash={} outputLength={} exitCode={} timedOut={} exitCodeKnown={}",
@@ -301,20 +337,22 @@ public class SshExecuteAdkTool {
             }
 
             long completedAt = System.currentTimeMillis();
-            ToolExecutionObserverRegistry.publish(
-                    agentSessionId,
-                    ToolExecutionEvent.completed(
-                            toolCallId,
-                            "executeCommand",
-                            arguments,
-                            result,
-                            success ? "success" : "error",
-                            startedAt,
-                            completedAt,
-                            output.length(),
-                            suggestion
-                    )
-            );
+            if (publishEvents) {
+                ToolExecutionObserverRegistry.publish(
+                        agentSessionId,
+                        ToolExecutionEvent.completed(
+                                toolCallId,
+                                "executeCommand",
+                                arguments,
+                                result,
+                                success ? "success" : "error",
+                                startedAt,
+                                completedAt,
+                                output.length(),
+                                suggestion
+                        )
+                );
+            }
             if (approvalTicket != null) {
                 commandApprovalService.recordExecutionResult(
                         approvalTicket,
@@ -339,7 +377,7 @@ public class SshExecuteAdkTool {
                         approvalTicket, status, null, false, 0);
             }
             return failureResult(toolCallId, agentSessionId, safeCommand, startedAt, status,
-                    cancelled ? "命令执行已取消。" : "命令执行异常，请检查 SSH 连接后重试。");
+                    cancelled ? "命令执行已取消。" : "命令执行异常，请检查 SSH 连接后重试。", publishEvents);
         } finally {
             if (approvalTicket != null) {
                 commandApprovalService.complete(approvalTicket);
@@ -354,27 +392,30 @@ public class SshExecuteAdkTool {
             String command,
             long startedAt,
             String status,
-            String message) {
+            String message,
+            boolean publishEvents) {
         long completedAt = System.currentTimeMillis();
         Map<String, Object> result = Map.of(
                 "success", false,
                 "output", message,
                 "command", command == null ? "" : command
         );
-        ToolExecutionObserverRegistry.publish(
-                agentSessionId,
-                ToolExecutionEvent.completed(
-                        toolCallId,
-                        "executeCommand",
-                        Map.of("command", command == null ? "" : command),
-                        result,
-                        status,
-                        startedAt,
-                        completedAt,
-                        0,
-                        message
-                )
-        );
+        if (publishEvents) {
+            ToolExecutionObserverRegistry.publish(
+                    agentSessionId,
+                    ToolExecutionEvent.completed(
+                            toolCallId,
+                            "executeCommand",
+                            Map.of("command", command == null ? "" : command),
+                            result,
+                            status,
+                            startedAt,
+                            completedAt,
+                            0,
+                            message
+                    )
+            );
+        }
         return result;
     }
 

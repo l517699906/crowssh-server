@@ -182,7 +182,9 @@ public class AgentServiceController {
             return aiAgentReActServiceCase.chatStream(requestDTO);
 
         } catch (Exception e) {
-            log.error("ReAct 流式对话初始化失败: exceptionType={} message={}", e.getClass().getName(), e.getMessage(), e);
+            Throwable cause = e.getCause();
+            log.error("ReAct 流式对话初始化失败: exceptionType={} causeType={}",
+                    e.getClass().getName(), cause == null ? "none" : cause.getClass().getName());
             ResponseBodyEmitter emitter = new ResponseBodyEmitter();
             emitter.completeWithError(new IllegalStateException(AGENT_INITIALIZATION_FAILURE_MESSAGE));
             return emitter;

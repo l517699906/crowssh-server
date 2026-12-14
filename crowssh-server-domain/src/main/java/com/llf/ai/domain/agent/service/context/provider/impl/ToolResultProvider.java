@@ -80,17 +80,28 @@ public class ToolResultProvider implements ContextProvider {
     public Map<String, Object> provide(String sessionId, String ownerId, String terminalSessionId,
                                        List<Map<String, Object>> messageHistory) {
         Map<String, Object> result = new HashMap<>();
-        List<ToolResultEntry> entries = results.getOrDefault(sessionId, Collections.emptyList());
-        if (entries.isEmpty()) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return result;
+        }
+        List<ToolResultEntry> entries = results.get(sessionId);
+        if (entries == null) {
+            log.info("[上下文管理] [工具执行摘要] 当前无可注入结果: sessionId={}", sessionId);
+            return result;
+        }
+        List<ToolResultEntry> snapshot;
+        synchronized (entries) {
+            snapshot = new java.util.ArrayList<>(entries);
+        }
+        if (snapshot.isEmpty()) {
             log.info("[上下文管理] [工具执行摘要] 当前无可注入结果: sessionId={}", sessionId);
             return result;
         }
 
         // 懒摘要：有缓存直接返回，否则重新生成
-        String summary = summaryCache.computeIfAbsent(sessionId, id -> generateSummary(entries));
+        String summary = summaryCache.computeIfAbsent(sessionId, id -> generateSummary(snapshot));
         result.put("toolResultSummary", summary);
         log.info("[上下文管理] [工具执行摘要] 已注入 Prompt: sessionId={}, entryCount={}, summaryLength={}",
-                sessionId, entries.size(), summary.length());
+                sessionId, snapshot.size(), summary.length());
         return result;
     }
 
@@ -122,6 +133,9 @@ public class ToolResultProvider implements ContextProvider {
      * </pre>
      */
     public void pushResult(String sessionId, String toolName, String result) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
         List<ToolResultEntry> entries = results.computeIfAbsent(
                 sessionId, k -> new CopyOnWriteArrayList<>());
         synchronized (entries) {

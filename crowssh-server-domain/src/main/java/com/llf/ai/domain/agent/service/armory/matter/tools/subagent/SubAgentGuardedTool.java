@@ -28,7 +28,17 @@ public final class SubAgentGuardedTool extends BaseTool {
                 scope = SubAgentExecutionScope.openFor(context);
                 ownedScope = true;
             }
-            scope = SubAgentExecutionScope.require();
+            try {
+                scope = SubAgentExecutionScope.require();
+            } catch (Throwable failure) {
+                if (ownedScope && scope != null) {
+                    try {
+                        scope.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+                return Single.error(failure);
+            }
             final var activeScope = scope;
             final boolean closeScope = ownedScope;
             return delegate.runAsync(args, context).doOnSuccess(result -> {

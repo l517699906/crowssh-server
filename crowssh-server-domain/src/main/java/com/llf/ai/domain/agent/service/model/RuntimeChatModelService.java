@@ -3,6 +3,7 @@ package com.llf.ai.domain.agent.service.model;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.llf.ai.domain.agent.model.valobj.RuntimeModelConfig;
+import com.llf.ai.types.security.OutboundIpPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ChatModel;
@@ -156,9 +157,9 @@ public class RuntimeChatModelService implements DisposableBean {
     }
 
     public RuntimeChatModelScope open(RuntimeModelConfig config) {
-        validateConnection(config);
+        RuntimeModelConnection connection = validateConnection(config);
         validateGeneration(config);
-        RuntimeChatModelContext.set(config);
+        RuntimeChatModelContext.set(config, connection);
         return new RuntimeChatModelScope();
     }
 
@@ -303,7 +304,11 @@ public class RuntimeChatModelService implements DisposableBean {
     }
 
     ChatModel build(RuntimeModelConfig config, List<ToolCallback> toolCallbacks) {
-        RuntimeModelConnection connection = validateConnection(config);
+        return build(config, null, toolCallbacks);
+    }
+
+    ChatModel build(RuntimeModelConfig config, RuntimeModelConnection validatedConnection, List<ToolCallback> toolCallbacks) {
+        RuntimeModelConnection connection = validatedConnection != null ? validatedConnection : validateConnection(config);
         validateGeneration(config);
         LOGGER.info(
                 "构建运行时 AI 模型: provider={}, protocol={}, model={}, host={}, toolCount={}",
@@ -456,18 +461,7 @@ public class RuntimeChatModelService implements DisposableBean {
     private void validatePublicHost(String host) {
         try {
             for (InetAddress address : InetAddress.getAllByName(host)) {
-                byte[] bytes = address.getAddress();
-                boolean uniqueLocalIpv6 = bytes.length == 16 && (bytes[0] & 0xfe) == 0xfc;
-                boolean carrierGradeNat = bytes.length == 4
-                        && (bytes[0] & 0xff) == 100
-                        && ((bytes[1] & 0xff) >= 64 && (bytes[1] & 0xff) <= 127);
-                if (address.isAnyLocalAddress()
-                        || address.isLoopbackAddress()
-                        || address.isLinkLocalAddress()
-                        || address.isSiteLocalAddress()
-                        || address.isMulticastAddress()
-                        || uniqueLocalIpv6
-                        || carrierGradeNat) {
+                if (OutboundIpPolicy.isRestricted(address)) {
                     throw new IllegalArgumentException("服务地址不能指向本机或内网地址");
                 }
             }

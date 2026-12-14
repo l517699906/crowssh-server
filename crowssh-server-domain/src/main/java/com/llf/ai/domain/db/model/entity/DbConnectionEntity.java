@@ -71,9 +71,8 @@ public class DbConnectionEntity {
         if (port < 1 || port > 65535) throw new IllegalArgumentException("端口号不合法");
         if (containsJdbcControlCharacter(host)) throw new IllegalArgumentException("主机地址包含非法字符");
         if (containsJdbcControlCharacter(defaultDatabase)) throw new IllegalArgumentException("默认数据库包含非法字符");
-        if (defaultDatabase != null && !defaultDatabase.isBlank()
-                && !defaultDatabase.matches("[A-Za-z_][A-Za-z0-9_$]{0,63}")) {
-            throw new IllegalArgumentException("默认数据库标识符不合法");
+        if (defaultDatabase != null && !defaultDatabase.isBlank()) {
+            com.llf.ai.domain.db.model.valobj.MysqlIdentifiers.requireValid(defaultDatabase, "默认数据库");
         }
         if (connectTimeout < 1 || connectTimeout > 30) throw new IllegalArgumentException("连接超时必须在 1～30 秒");
         if (queryTimeout < 1 || queryTimeout > 120) throw new IllegalArgumentException("查询超时必须在 1～120 秒");

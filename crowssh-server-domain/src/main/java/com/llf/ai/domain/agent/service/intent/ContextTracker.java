@@ -8,9 +8,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.Iterator;
-import java.util.LinkedList;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 上下文追踪器
@@ -48,8 +49,10 @@ public class ContextTracker {
     private static final int MAX_SESSIONS = 500;
     /** 会话过期时间：30 分钟无活跃则淘汰 */
     private static final long SESSION_TTL_MS = 30 * 60 * 1000L;
+    private static final long EVICT_INTERVAL_MS = 60 * 1000L;
 
     private final Map<String, ConversationContextVO> contexts = new ConcurrentHashMap<>();
+    private final AtomicLong lastEvictAt = new AtomicLong();
 
     /**
      * 获取（或创建）会话上下文。
@@ -75,7 +78,7 @@ public class ContextTracker {
         return contexts.computeIfAbsent(sessionId, id -> {
             long now = System.currentTimeMillis();
             return ConversationContextVO.builder()
-                    .recentIntents(new LinkedList<>())
+                    .recentIntents(new CopyOnWriteArrayList<>())
                     .turnCount(0)
                     .sessionStartTime(now)
                     .lastActiveTime(now)
@@ -109,17 +112,19 @@ public class ContextTracker {
      */
     public void updateContext(String sessionId, IntentResultVO result) {
         ConversationContextVO ctx = getContext(sessionId);
-        ctx.getRecentIntents().addLast(IntentHistoryEntryVO.builder()
-                .intent(result.getIntent())
-                .confidence(result.getConfidence())
-                .timestamp(System.currentTimeMillis())
-                .build());
-        if (ctx.getRecentIntents().size() > WINDOW_SIZE) {
-            ctx.getRecentIntents().removeFirst();
+        synchronized (ctx) {
+            ctx.getRecentIntents().add(IntentHistoryEntryVO.builder()
+                    .intent(result.getIntent())
+                    .confidence(result.getConfidence())
+                    .timestamp(System.currentTimeMillis())
+                    .build());
+            while (ctx.getRecentIntents().size() > WINDOW_SIZE) {
+                ctx.getRecentIntents().remove(0);
+            }
+            ctx.setTurnCount(ctx.getTurnCount() + 1);
+            ctx.setLastIntent(result.getIntent());
+            ctx.setLastActiveTime(System.currentTimeMillis());
         }
-        ctx.setTurnCount(ctx.getTurnCount() + 1);
-        ctx.setLastIntent(result.getIntent());
-        ctx.setLastActiveTime(System.currentTimeMillis());
     }
 
     /**
@@ -234,6 +239,13 @@ public class ContextTracker {
      */
     private void evictExpired() {
         long now = System.currentTimeMillis();
+        long prev = lastEvictAt.get();
+        if (now - prev < EVICT_INTERVAL_MS && contexts.size() <= MAX_SESSIONS) {
+            return;
+        }
+        if (!lastEvictAt.compareAndSet(prev, now) && contexts.size() <= MAX_SESSIONS) {
+            return;
+        }
         Iterator<Map.Entry<String, ConversationContextVO>> it = contexts.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, ConversationContextVO> e = it.next();

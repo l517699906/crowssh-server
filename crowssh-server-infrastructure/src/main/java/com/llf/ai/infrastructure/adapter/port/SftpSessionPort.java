@@ -3,9 +3,12 @@ package com.llf.ai.infrastructure.adapter.port;
 import com.llf.ai.domain.ssh.adapter.port.ISftpSessionPort;
 import com.llf.ai.domain.ssh.adapter.port.SftpContentEntity;
 import com.llf.ai.domain.ssh.adapter.port.SftpFileEntity;
+import com.llf.ai.domain.ssh.model.valobj.SshConnectionInvalidatedEvent;
 import com.llf.ai.domain.ssh.service.sftp.SftpVersionConflictException;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import net.schmizz.sshj.connection.channel.direct.Session;
+import net.schmizz.sshj.connection.channel.direct.Signal;
 import net.schmizz.sshj.sftp.FileAttributes;
 import net.schmizz.sshj.sftp.FileMode;
 import net.schmizz.sshj.sftp.RenameFlags;
@@ -14,6 +17,7 @@ import net.schmizz.sshj.sftp.SFTPClient;
 import net.schmizz.sshj.xfer.LocalDestFile;
 import net.schmizz.sshj.xfer.LocalFileFilter;
 import net.schmizz.sshj.xfer.LocalSourceFile;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.io.ByteArrayOutputStream;
@@ -29,7 +33,9 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Slf4j
 @Component
@@ -51,6 +57,8 @@ public class SftpSessionPort implements ISftpSessionPort {
 
             archive = os.path.realpath(sys.argv[1])
             target = os.path.realpath(sys.argv[2])
+            MAX_MEMBERS = 10000
+            MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
             def destination(name):
                 if "\\x00" in name:
@@ -63,18 +71,30 @@ public class SftpSessionPort implements ISftpSessionPort {
                     raise ValueError("Archive member escapes target directory: " + name)
                 return resolved
 
-            def write_stream(source, output, mode=0):
+            def write_stream(source, output, mode=0, total_state=None):
                 os.makedirs(os.path.dirname(output), exist_ok=True)
                 with source, open(output, "xb") as destination_file:
-                    shutil.copyfileobj(source, destination_file)
+                    while True:
+                        chunk = source.read(65536)
+                        if not chunk:
+                            break
+                        if total_state is not None:
+                            total_state[0] += len(chunk)
+                            if total_state[0] > MAX_TOTAL_BYTES:
+                                raise ValueError("Archive extracted size exceeds limit")
+                        destination_file.write(chunk)
                 if mode:
                     os.chmod(output, mode & 0o777)
 
             try:
                 os.mkdir(target)
+                total_state = [0]
                 if zipfile.is_zipfile(archive):
                     with zipfile.ZipFile(archive) as source_archive:
-                        for member in source_archive.infolist():
+                        members = source_archive.infolist()
+                        if len(members) > MAX_MEMBERS:
+                            raise ValueError("Archive member count exceeds limit")
+                        for member in members:
                             mode = (member.external_attr >> 16) & 0xFFFF
                             if stat.S_ISLNK(mode):
                                 raise ValueError("Archive links are not supported: " + member.filename)
@@ -82,10 +102,14 @@ public class SftpSessionPort implements ISftpSessionPort {
                             if member.is_dir():
                                 os.makedirs(output, exist_ok=True)
                             else:
-                                write_stream(source_archive.open(member), output, mode)
+                                write_stream(source_archive.open(member), output, mode, total_state)
                 elif tarfile.is_tarfile(archive):
                     with tarfile.open(archive, "r:*") as source_archive:
+                        count = 0
                         for member in source_archive.getmembers():
+                            count += 1
+                            if count > MAX_MEMBERS:
+                                raise ValueError("Archive member count exceeds limit")
                             if not member.isdir() and not member.isfile():
                                 raise ValueError("Archive links and special files are not supported: " + member.name)
                             output = destination(member.name)
@@ -95,7 +119,7 @@ public class SftpSessionPort implements ISftpSessionPort {
                                 source = source_archive.extractfile(member)
                                 if source is None:
                                     raise ValueError("Cannot read archive member: " + member.name)
-                                write_stream(source, output, member.mode)
+                                write_stream(source, output, member.mode, total_state)
                 else:
                     lower_name = archive.lower()
                     formats = ((".gz", gzip.open), (".bz2", bz2.open), (".xz", lzma.open))
@@ -105,22 +129,86 @@ public class SftpSessionPort implements ISftpSessionPort {
                         raise ValueError("Unsupported archive format")
                     suffix, opener = match
                     output_name = os.path.basename(archive)[:-len(suffix)] or "extracted"
-                    write_stream(opener(archive, "rb"), destination(output_name))
+                    write_stream(opener(archive, "rb"), destination(output_name), 0, total_state)
             except BaseException:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
             """;
 
     private final SshSessionPort sshSessionPort;
+    private final ConcurrentHashMap<String, SFTPClient> cachedClients = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ReentrantLock> clientLocks = new ConcurrentHashMap<>();
 
     public SftpSessionPort(SshSessionPort sshSessionPort) {
         this.sshSessionPort = sshSessionPort;
     }
 
+    @EventListener
+    public void onSshConnectionInvalidated(SshConnectionInvalidatedEvent event) {
+        if (event != null && event.connectionId() != null) {
+            evictClient(event.connectionId());
+        }
+    }
+
+    @PreDestroy
+    void closeAllClients() {
+        for (String connectionId : List.copyOf(cachedClients.keySet())) {
+            evictClient(connectionId);
+        }
+    }
+
+    private ReentrantLock lockFor(String connectionId) {
+        return clientLocks.computeIfAbsent(connectionId, key -> new ReentrantLock());
+    }
+
+    private void evictClient(String connectionId) {
+        ReentrantLock lock = lockFor(connectionId);
+        lock.lock();
+        try {
+            closeQuietly(cachedClients.remove(connectionId));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @FunctionalInterface
+    private interface SftpAction<T> {
+        T execute(SFTPClient client) throws IOException;
+    }
+
+    private <T> T withSftpClient(String connectionId, boolean retryable, SftpAction<T> action)
+            throws IOException {
+        ReentrantLock lock = lockFor(connectionId);
+        lock.lock();
+        try {
+            if (!sshSessionPort.isConnected(connectionId)) {
+                closeQuietly(cachedClients.remove(connectionId));
+            }
+            SFTPClient client = cachedClients.get(connectionId);
+            if (client == null) {
+                client = sshSessionPort.openSftpClient(connectionId);
+                cachedClients.put(connectionId, client);
+            }
+            try {
+                return action.execute(client);
+            } catch (IOException firstError) {
+                closeQuietly(cachedClients.remove(connectionId));
+                if (!retryable || !sshSessionPort.isConnected(connectionId)) {
+                    throw firstError;
+                }
+                SFTPClient fresh = sshSessionPort.openSftpClient(connectionId);
+                cachedClients.put(connectionId, fresh);
+                return action.execute(fresh);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public String canonicalize(String connectionId, String path) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            return client.canonicalize(path);
+        try {
+            return withSftpClient(connectionId, true, client -> client.canonicalize(path));
         } catch (IOException e) {
             throw transferError("解析远程路径失败", e);
         }
@@ -128,34 +216,62 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     @Override
     public List<SftpFileEntity> list(String connectionId, String path) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            return client.ls(path).stream()
-                    .filter(resource -> !".".equals(resource.getName())
-                            && !"..".equals(resource.getName()))
-                    .map(this::toEntity)
-                    .sorted((left, right) -> {
-                        if (left.isDirectory() != right.isDirectory()) {
-                            return left.isDirectory() ? -1 : 1;
-                        }
-                        return left.getName().compareToIgnoreCase(right.getName());
-                    })
-                    .toList();
+        try {
+            return withSftpClient(connectionId, true, client -> listEntries(client, path));
         } catch (IOException e) {
             throw transferError("读取远程目录失败", e);
         }
     }
 
     @Override
+    public SftpListResult listDirectory(String connectionId, String path) {
+        try {
+            return withSftpClient(connectionId, true, client -> {
+                String resolvedPath = client.canonicalize(path);
+                return new SftpListResult(resolvedPath, listEntries(client, resolvedPath));
+            });
+        } catch (IOException e) {
+            throw transferError("读取远程目录失败", e);
+        }
+    }
+
+    private List<SftpFileEntity> listEntries(SFTPClient client, String path) throws IOException {
+        return client.ls(path).stream()
+                .filter(resource -> !".".equals(resource.getName())
+                        && !"..".equals(resource.getName()))
+                .map(this::toEntity)
+                .sorted((left, right) -> {
+                    if (left.isDirectory() != right.isDirectory()) {
+                        return left.isDirectory() ? -1 : 1;
+                    }
+                    return left.getName().compareToIgnoreCase(right.getName());
+                })
+                .toList();
+    }
+
+    @Override
     public void upload(String connectionId, String remotePath, String fileName,
                        long size, InputStream inputStream) {
-        String safeName = fileName.replace('\\', '/');
-        safeName = safeName.substring(safeName.lastIndexOf('/') + 1);
-        if (safeName.isBlank()) {
-            throw new IllegalArgumentException("上传文件名不能为空");
+        if (remotePath == null || remotePath.isBlank() || remotePath.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("上传目录无效");
+        }
+        for (String segment : remotePath.replace('\\', '/').split("/")) {
+            if (".".equals(segment) || "..".equals(segment)) {
+                throw new IllegalArgumentException("上传目录不能包含 . 或 ..");
+            }
+        }
+        String safeName = fileName == null ? "" : fileName.replace('\\', '/');
+        safeName = safeName.substring(safeName.lastIndexOf('/') + 1).trim();
+        if (safeName.isBlank() || ".".equals(safeName) || "..".equals(safeName) || safeName.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("上传文件名无效");
         }
         String target = join(remotePath, safeName);
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            client.put(new StreamSourceFile(safeName, size, inputStream), target);
+        String finalName = safeName;
+        try {
+            withSftpClient(connectionId, false, client -> {
+                client.put(new StreamSourceFile(finalName, size, inputStream), target);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("上传文件失败", e);
         }
@@ -163,8 +279,11 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     @Override
     public void download(String connectionId, String remotePath, OutputStream outputStream) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            client.get(remotePath, new StreamDestFile(outputStream));
+        try {
+            withSftpClient(connectionId, false, client -> {
+                client.get(remotePath, new StreamDestFile(outputStream));
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("下载文件失败", e);
         }
@@ -172,8 +291,8 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     @Override
     public long fileSize(String connectionId, String remotePath) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            return client.size(remotePath);
+        try {
+            return withSftpClient(connectionId, true, client -> client.size(remotePath));
         } catch (IOException e) {
             throw transferError("读取文件信息失败", e);
         }
@@ -185,9 +304,12 @@ public class SftpSessionPort implements ISftpSessionPort {
         if (targetPath.equals(remotePath)) {
             return;
         }
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            requireAvailable(client, targetPath);
-            client.rename(remotePath, targetPath);
+        try {
+            withSftpClient(connectionId, true, client -> {
+                requireAvailable(client, targetPath);
+                client.rename(remotePath, targetPath);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("重命名失败", e);
         }
@@ -196,9 +318,12 @@ public class SftpSessionPort implements ISftpSessionPort {
     @Override
     public void createDirectory(String connectionId, String remotePath, String name) {
         String targetPath = join(remotePath, name);
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            requireAvailable(client, targetPath);
-            client.mkdir(targetPath);
+        try {
+            withSftpClient(connectionId, true, client -> {
+                requireAvailable(client, targetPath);
+                client.mkdir(targetPath);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("新建文件夹失败", e);
         }
@@ -207,10 +332,13 @@ public class SftpSessionPort implements ISftpSessionPort {
     @Override
     public void createFile(String connectionId, String remotePath, String name) {
         String targetPath = join(remotePath, name);
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            requireAvailable(client, targetPath);
-            client.put(new StreamSourceFile(
-                    name, 0, new java.io.ByteArrayInputStream(new byte[0])), targetPath);
+        try {
+            withSftpClient(connectionId, true, client -> {
+                requireAvailable(client, targetPath);
+                client.put(new StreamSourceFile(
+                        name, 0, new java.io.ByteArrayInputStream(new byte[0])), targetPath);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("新建文件失败", e);
         }
@@ -250,8 +378,13 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     @Override
     public void delete(String connectionId, String remotePath) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            deleteEntry(client, canonicalMutationPath(client, remotePath), 0);
+        try {
+            withSftpClient(connectionId, true, client -> {
+                String canonicalPath = canonicalMutationPath(client, remotePath);
+                FileAttributes attributes = client.lstat(canonicalPath);
+                deleteEntry(client, canonicalPath, attributes, 0);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("删除远程条目失败", e);
         }
@@ -259,8 +392,11 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     @Override
     public void chmod(String connectionId, String remotePath, int permissions) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            client.chmod(remotePath, permissions);
+        try {
+            withSftpClient(connectionId, true, client -> {
+                client.chmod(remotePath, permissions);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("修改远程权限失败", e);
         }
@@ -268,8 +404,8 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     @Override
     public SftpContentEntity readContent(String connectionId, String remotePath, long maxSize) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            return readContent(client, remotePath, maxSize);
+        try {
+            return withSftpClient(connectionId, true, client -> readContent(client, remotePath, maxSize));
         } catch (ContentTooLargeException e) {
             throw new IllegalArgumentException("文本文件不能超过 2 MB", e);
         } catch (IOException e) {
@@ -284,38 +420,44 @@ public class SftpSessionPort implements ISftpSessionPort {
             throw new IllegalArgumentException("文本文件不能超过 2 MB");
         }
         String temporaryPath = temporaryPath(remotePath);
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            FileAttributes originalAttributes = requireEditableFile(client, remotePath, maxSize);
-            SftpContentEntity original = downloadContent(
-                    client, remotePath, originalAttributes, maxSize);
-            requireVersion(expectedVersion, original.getVersion());
+        try {
+            return withSftpClient(connectionId, false, client -> {
+                FileAttributes originalAttributes = requireEditableFile(client, remotePath, maxSize);
+                SftpContentEntity original = downloadContent(
+                        client, remotePath, originalAttributes, maxSize);
+                requireVersion(expectedVersion, original.getVersion());
 
-            boolean temporaryFileCreated = false;
-            try {
-                client.put(new StreamSourceFile(
-                        fileName(temporaryPath), content.length,
-                        new java.io.ByteArrayInputStream(content)), temporaryPath);
-                temporaryFileCreated = true;
-                client.chmod(temporaryPath, originalAttributes.getMode().getPermissionsMask());
+                boolean temporaryFileCreated = false;
+                try {
+                    client.put(new StreamSourceFile(
+                            fileName(temporaryPath), content.length,
+                            new java.io.ByteArrayInputStream(content)), temporaryPath);
+                    temporaryFileCreated = true;
+                    client.chmod(temporaryPath, originalAttributes.getMode().getPermissionsMask());
 
-                // 上传临时文件期间远端仍可能被外部程序修改，替换前再检查一次。
-                SftpContentEntity latest = readContent(client, remotePath, maxSize);
-                requireVersion(expectedVersion, latest.getVersion());
-                client.rename(temporaryPath, remotePath,
-                        EnumSet.of(RenameFlags.OVERWRITE, RenameFlags.ATOMIC));
-                temporaryFileCreated = false;
+                    // 优先用 lstat 元数据快速比对；仅当 size/mtime 变化时重新全量下载比对哈希。
+                    FileAttributes currentAttributes = requireEditableFile(client, remotePath, maxSize);
+                    if (currentAttributes.getSize() != originalAttributes.getSize()
+                            || currentAttributes.getMtime() != originalAttributes.getMtime()) {
+                        SftpContentEntity latest = readContent(client, remotePath, maxSize);
+                        requireVersion(expectedVersion, latest.getVersion());
+                    }
+                    client.rename(temporaryPath, remotePath,
+                            EnumSet.of(RenameFlags.OVERWRITE, RenameFlags.ATOMIC));
+                    temporaryFileCreated = false;
 
-                FileAttributes savedAttributes = client.stat(remotePath);
-                return SftpContentEntity.builder()
-                        .content(content)
-                        .version(version(content))
-                        .modifiedAt(savedAttributes.getMtime())
-                        .build();
-            } finally {
-                if (temporaryFileCreated) {
-                    removeTemporaryFile(client, temporaryPath);
+                    FileAttributes savedAttributes = client.stat(remotePath);
+                    return SftpContentEntity.builder()
+                            .content(content)
+                            .version(version(content))
+                            .modifiedAt(savedAttributes.getMtime())
+                            .build();
+                } finally {
+                    if (temporaryFileCreated) {
+                        removeTemporaryFile(client, temporaryPath);
+                    }
                 }
-            }
+            });
         } catch (ContentTooLargeException e) {
             throw new SftpVersionConflictException("远程文件已发生变化，请重新加载后再保存");
         } catch (IOException e) {
@@ -341,12 +483,11 @@ public class SftpSessionPort implements ISftpSessionPort {
         }
     }
 
-    private void deleteEntry(SFTPClient client, String path, int depth) throws IOException {
+    private void deleteEntry(SFTPClient client, String path, FileAttributes attributes, int depth) throws IOException {
         if (depth > MAX_DELETE_DEPTH) {
             throw new IOException("远程目录层级过深，已停止删除");
         }
-        FileAttributes attributes = client.lstat(path);
-        if (attributes.getType() != FileMode.Type.DIRECTORY) {
+        if (attributes == null || attributes.getType() != FileMode.Type.DIRECTORY) {
             client.rm(path);
             return;
         }
@@ -355,7 +496,7 @@ public class SftpSessionPort implements ISftpSessionPort {
             if (".".equals(child.getName()) || "..".equals(child.getName())) {
                 continue;
             }
-            deleteEntry(client, child.getPath(), depth + 1);
+            deleteEntry(client, child.getPath(), child.getAttributes(), depth + 1);
         }
         client.rmdir(path);
     }
@@ -385,10 +526,13 @@ public class SftpSessionPort implements ISftpSessionPort {
     }
 
     private void requireTargetAvailable(String connectionId, String targetPath, String message) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            if (client.statExistence(targetPath) != null) {
-                throw new IllegalArgumentException(message);
-            }
+        try {
+            withSftpClient(connectionId, true, client -> {
+                if (client.statExistence(targetPath) != null) {
+                    throw new IllegalArgumentException(message);
+                }
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("检查远程目标失败", e);
         }
@@ -396,19 +540,26 @@ public class SftpSessionPort implements ISftpSessionPort {
 
     private void publishTemporaryEntry(
             String connectionId, String temporaryPath, String targetPath) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            requireAvailable(client, targetPath);
-            client.rename(temporaryPath, targetPath);
+        try {
+            withSftpClient(connectionId, true, client -> {
+                requireAvailable(client, targetPath);
+                client.rename(temporaryPath, targetPath);
+                return null;
+            });
         } catch (IOException e) {
             throw transferError("发布远程操作结果失败", e);
         }
     }
 
     private void removeEntryQuietly(String connectionId, String path) {
-        try (SFTPClient client = sshSessionPort.openSftpClient(connectionId)) {
-            if (client.statExistence(path) != null) {
-                deleteEntry(client, path, 0);
-            }
+        try {
+            withSftpClient(connectionId, true, client -> {
+                FileAttributes attributes = client.statExistence(path);
+                if (attributes != null) {
+                    deleteEntry(client, path, attributes, 0);
+                }
+                return null;
+            });
         } catch (IOException | RuntimeException e) {
             log.warn("清理 SFTP 操作临时条目失败 path={} error={}", path, e.getMessage());
         }
@@ -444,6 +595,11 @@ public class SftpSessionPort implements ISftpSessionPort {
             stderrReader = startOutputReader(command.getErrorStream(), stderr, action + " stderr");
             command.join(ARCHIVE_COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             if (command.isOpen()) {
+                try {
+                    command.signal(Signal.TERM);
+                    command.join(250, TimeUnit.MILLISECONDS);
+                } catch (IOException | RuntimeException ignored) {
+                }
                 closeQuietly(command);
                 joinReader(stdoutReader);
                 joinReader(stderrReader);
@@ -465,6 +621,8 @@ public class SftpSessionPort implements ISftpSessionPort {
         } finally {
             closeQuietly(command);
             closeQuietly(session);
+            joinReader(stdoutReader);
+            joinReader(stderrReader);
         }
     }
 

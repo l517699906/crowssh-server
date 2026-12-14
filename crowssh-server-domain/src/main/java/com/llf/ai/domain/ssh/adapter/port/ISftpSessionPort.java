@@ -13,6 +13,14 @@ public interface ISftpSessionPort {
 
     List<SftpFileEntity> list(String connectionId, String path);
 
+    default SftpListResult listDirectory(String connectionId, String path) {
+        String resolvedPath = canonicalize(connectionId, path);
+        return new SftpListResult(resolvedPath, list(connectionId, resolvedPath));
+    }
+
+    record SftpListResult(String resolvedPath, List<SftpFileEntity> files) {
+    }
+
     void upload(String connectionId, String remotePath, String fileName,
                 long size, InputStream inputStream);
 

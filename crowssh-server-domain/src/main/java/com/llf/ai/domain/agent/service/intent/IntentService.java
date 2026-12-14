@@ -8,6 +8,7 @@ import com.llf.ai.domain.agent.service.intent.classifier.impl.LLMIntentClassifie
 import com.llf.ai.domain.agent.service.intent.classifier.impl.RuleIntentClassifier;
 import org.springframework.ai.openai.api.OpenAiApi;
 import com.llf.ai.domain.agent.service.IIntentService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import jakarta.annotation.Resource;
@@ -91,6 +92,14 @@ public class IntentService implements IIntentService {
     @Resource
     private ContextTracker contextTracker;
 
+    /** 默认关闭 LLM 意图分类，避免无有效配置时同步请求阻塞主对话链路。 */
+    @Value("${crowssh.intent.llm-enabled:false}")
+    private boolean llmFallbackEnabled;
+
+    public void setLlmFallbackEnabled(boolean llmFallbackEnabled) {
+        this.llmFallbackEnabled = llmFallbackEnabled;
+    }
+
     /**
      * LRU 缓存：基于 LinkedHashMap 的 access-order 模式，最大 200 条目。
      * 缓存键为 sessionId+hash(message)，有效期 5 分钟，避免同一消息短时间内重复分类。
@@ -150,17 +159,21 @@ public class IntentService implements IIntentService {
 
         IntentResultVO finalResult;
 
-        // 连续失败次数过多：跳过规则层，直接 LLM 兜底，门槛放宽
+        // 连续失败次数过多：跳过规则层；仅在显式启用 LLM 兜底时调用
         if (failures >= FAILURE_FALLBACK_THRESHOLD) {
-            IntentResultVO llmResult = llmClassifier.classify(message, context);
-            finalResult = llmResult.getConfidence() >= 0.3 ? llmResult : toUnknown(llmResult);
+            if (!llmFallbackEnabled) {
+                finalResult = toUnknown(null);
+            } else {
+                IntentResultVO llmResult = llmClassifier.classify(message, context);
+                finalResult = llmResult.getConfidence() >= 0.3 ? llmResult : toUnknown(llmResult);
+            }
         } else {
             // 第1层：规则分类（< 1ms）
             IntentResultVO ruleResult = ruleClassifier.classify(message, context);
-            if (ruleResult.getConfidence() >= 0.8) {
+            if (ruleResult.getConfidence() >= 0.8 || !llmFallbackEnabled) {
                 finalResult = ruleResult;
             } else {
-                // 第2层：LLM 分类（100-500ms）
+                // 第2层：LLM 分类（仅显式启用时触发）
                 IntentResultVO llmResult = llmClassifier.classify(message, context);
                 finalResult = llmResult.getConfidence() >= 0.5 ? llmResult : ruleResult;
             }
@@ -199,10 +212,8 @@ public class IntentService implements IIntentService {
             return null;
         }
 
-        // 仅在确认为失败时记录，避免一轮多工具结果重复累计
-        if (!success) {
-            contextTracker.recordFeedback(sessionId, false);
-        }
+        // 记录成功以重置连续失败计数，失败时累加
+        contextTracker.recordFeedback(sessionId, success);
 
         if (success) {
             return null;
@@ -351,7 +362,7 @@ public class IntentService implements IIntentService {
      * @return 十六进制哈希字符串
      */
     private String hashMessage(String message) {
-        return Integer.toHexString(message.hashCode());
+        return Integer.toHexString((message == null ? "" : message).hashCode());
     }
 
     /**

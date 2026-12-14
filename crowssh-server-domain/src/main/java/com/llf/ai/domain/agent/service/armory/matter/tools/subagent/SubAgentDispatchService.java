@@ -67,8 +67,16 @@ public class SubAgentDispatchService {
                 return result[0];
             } finally {
                 SubAgentExecutionScope.unregister(childId);
-                // 独立子会话不会进入用户聊天列表，结束后释放内存及上下文。
-                runner.sessionService().deleteSession(agent.name(), context.getUserId(), childId).blockingAwait();
+                // 清除中断标志以确保内存子会话清理不被跳过，随后恢复原中断状态。
+                boolean wasInterrupted = Thread.interrupted();
+                try {
+                    runner.sessionService().deleteSession(agent.name(), context.getUserId(), childId).blockingAwait();
+                } catch (RuntimeException ignored) {
+                } finally {
+                    if (wasInterrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
             }
         }
     }

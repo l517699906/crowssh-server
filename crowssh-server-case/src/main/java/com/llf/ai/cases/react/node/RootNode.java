@@ -75,9 +75,10 @@ public class RootNode extends AbstractAIAgentReActSupport {
         dynamicContext.setAgentId(agentId);
         dynamicContext.setTerminalSessionId(terminalSessionId);
         java.util.List<java.util.Map<String, Object>> history = new java.util.ArrayList<>();
-        java.util.List<ChatMessageEntity> recentMessages = longTermMemoryService == null
-                ? java.util.List.of()
-                : longTermMemoryService.getRecentMessages(userId, sessionId, 50);
+        java.util.List<ChatMessageEntity> recentMessages =
+                (dynamicContext.getDatabaseBinding() != null || longTermMemoryService == null)
+                        ? java.util.List.of()
+                        : longTermMemoryService.getRecentMessages(userId, sessionId, 50);
         if (recentMessages == null) {
             recentMessages = java.util.List.of();
         }

@@ -1,12 +1,11 @@
 package com.llf.ai.infrastructure.security;
 
 import com.llf.ai.domain.ssh.adapter.port.SshTargetBlockedException;
+import com.llf.ai.types.security.OutboundIpPolicy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.net.Inet4Address;
-import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.Arrays;
@@ -70,57 +69,7 @@ public class SshOutboundPolicy {
     }
 
     static boolean isRestricted(InetAddress address) {
-        if (address.isAnyLocalAddress()
-                || address.isLoopbackAddress()
-                || address.isLinkLocalAddress()
-                || address.isSiteLocalAddress()
-                || address.isMulticastAddress()) {
-            return true;
-        }
-
-        if (address instanceof Inet4Address) {
-            return isRestrictedIpv4(address.getAddress());
-        }
-        if (address instanceof Inet6Address) {
-            byte[] bytes = address.getAddress();
-            // IPv4-mapped IPv6 addresses must use the IPv4 policy as well.
-            if (isIpv4Mapped(bytes)) {
-                return isRestrictedIpv4(Arrays.copyOfRange(bytes, 12, 16));
-            }
-            int first = bytes[0] & 0xff;
-            int second = bytes[1] & 0xff;
-            // Unique-local (fc00::/7), documentation (2001:db8::/32),
-            // and deprecated site-local (fec0::/10).
-            return (first & 0xfe) == 0xfc
-                    || (first == 0x20 && second == 0x01
-                    && (bytes[2] & 0xff) == 0x0d && (bytes[3] & 0xff) == 0xb8)
-                    || (first == 0xfe && (second & 0xc0) == 0xc0);
-        }
-        return true;
-    }
-
-    private static boolean isRestrictedIpv4(byte[] bytes) {
-        int first = bytes[0] & 0xff;
-        int second = bytes[1] & 0xff;
-        int third = bytes[2] & 0xff;
-        return first == 0
-                || first == 10
-                || first == 100 && second >= 64 && second <= 127 // CGNAT
-                || first == 127
-                || first == 169 && second == 254
-                || first == 172 && second >= 16 && second <= 31
-                || first == 192 && second == 0 && (third == 0 || third == 2)
-                || first == 192 && second == 168
-                || first == 198 && (second == 18 || second == 19 || second == 51)
-                || first == 203 && second == 0 && third == 113
-                || first >= 224;
-    }
-
-    private static boolean isIpv4Mapped(byte[] bytes) {
-        for (int i = 0; i < 10; i++) {
-            if (bytes[i] != 0) return false;
-        }
-        return bytes[10] == (byte) 0xff && bytes[11] == (byte) 0xff;
+        return OutboundIpPolicy.isRestricted(address);
     }
 
     private List<String> parseAllowlist(String value) {

@@ -94,4 +94,16 @@ public interface ISshTerminalService {
      */
     void writeTerminal(String ownerId, String sessionId, String input);
 
+    /**
+     * 注册终端输出到达时的推送回调。
+     */
+    default void registerOutputListener(String ownerId, String sessionId, Runnable onOutput) {
+    }
+
+    /**
+     * 注销终端输出到达时的推送回调。
+     */
+    default void unregisterOutputListener(String ownerId, String sessionId, Runnable onOutput) {
+    }
+
 }

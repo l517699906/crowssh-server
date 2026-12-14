@@ -12,6 +12,7 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 WORKDIR /app
 COPY target/ai-agent-scaffold-app.jar /app/crowssh-server.jar
+COPY config/milestone-rules.json /app/config/milestone-rules.json
 
 EXPOSE 8091
 

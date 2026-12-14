@@ -52,13 +52,19 @@ public class SftpService implements ISftpService {
     }
 
     @Override
+    public ISftpSessionPort.SftpListResult listDirectory(String ownerId, String connectionId, String path) {
+        requireConnected(ownerId, connectionId);
+        return sftpSessionPort.listDirectory(connectionId, normalizePath(path));
+    }
+
+    @Override
     public void upload(String ownerId, String connectionId, String remotePath, String fileName,
                        long size, InputStream inputStream) {
         requireConnected(ownerId, connectionId);
-        if (fileName == null || fileName.isBlank()) {
-            throw new IllegalArgumentException("上传文件名不能为空");
-        }
-        sftpSessionPort.upload(connectionId, remotePath, fileName, size, inputStream);
+        requireMutationPath(remotePath);
+        String sanitized = fileName == null ? "" : fileName.replace('\\', '/');
+        String baseName = sanitized.substring(sanitized.lastIndexOf('/') + 1);
+        sftpSessionPort.upload(connectionId, remotePath, requireEntryName(baseName, "上传文件名"), size, inputStream);
     }
 
     @Override

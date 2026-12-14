@@ -85,15 +85,20 @@ public class TaskProvider implements ContextProvider {
         // 这里我们先对可能带后缀的 user message 做一次简单清洗。
         if (messageHistory != null) {
             messageHistory.stream()
-                    .filter(m -> "user".equals(m.get("role")))
+                    .filter(java.util.Objects::nonNull)
+                    .filter(m -> {
+                        Object role = m.get("role");
+                        return role != null && "user".equalsIgnoreCase(String.valueOf(role).trim());
+                    })
                     .findFirst()
                     .ifPresent(m -> {
-                        String content = (String) m.get("content");
+                        Object rawContent = m.get("content");
+                        String content = rawContent == null ? null : String.valueOf(rawContent);
                         if (content != null) {
                             result.put("taskDescription", stripDynamicSuffix(content));
+                            log.info("[上下文管理] [当前任务] 已提取: sessionId={}, messageLength={}",
+                                    sessionId, content.length());
                         }
-                        log.info("[上下文管理] [当前任务] 已提取: sessionId={}, messageLength={}",
-                                sessionId, content.toString().length());
                     });
         }
         return result;

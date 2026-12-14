@@ -14,12 +14,6 @@ thread:
 
 # 数据库配置；启动时配置数据库资源信息
 spring:
-  config:
-    import:
-#      - classpath:agent/test-agent.yml
-#      - classpath:agent/only-one-agent.yml
-#      - classpath:agent/parallel_research_app.yml
-      - classpath:agent/ssh-agent.yml
   datasource:
     username: ${CROWSSH_DB_USERNAME:root}
     password: ${CROWSSH_DB_PASSWORD}
@@ -46,12 +40,6 @@ logging:
     root: info
   config: classpath:logback-spring.xml
 
-# 里程碑识别规则热加载
-ai:
-  agent:
-    milestone:
-      rules-file: ${MILESTONE_RULES_FILE:./config/milestone-rules.json}
-      reload-interval-ms: ${MILESTONE_RULES_RELOAD_INTERVAL_MS:2000}
 # 开发环境可通过环境变量显式放行受控内网测试目标，默认仍不放行。
 crowssh:
   security:

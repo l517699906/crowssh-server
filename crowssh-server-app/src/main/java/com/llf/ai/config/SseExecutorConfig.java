@@ -39,19 +39,21 @@ public class SseExecutorConfig {
     private int heartbeatPoolSize;
 
     /**
-     * ReAct 流式任务执行器。核心=最大并发数、{@link SynchronousQueue} 不缓冲、
-     * {@code CallerRunsPolicy} 提供背压；线程命名 {@code react-stream-*} 保留日志连续性。
+     * ReAct 流式任务执行器。核心=最大并发数（允许空闲回收）、{@link SynchronousQueue} 不缓冲、
+     * {@code AbortPolicy} 在满载时快速拒绝，防止阻塞 Tomcat 工作线程导致请求流缓冲。
      */
     @Bean(name = "sseStreamExecutor", destroyMethod = "shutdown")
     public ExecutorService sseStreamExecutor() {
-        return new ThreadPoolExecutor(
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
                 maxConcurrentStreams,
                 maxConcurrentStreams,
                 60L,
                 TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 namedDaemonFactory("react-stream-"),
-                new ThreadPoolExecutor.CallerRunsPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     /**

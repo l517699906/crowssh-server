@@ -17,8 +17,6 @@ public record DbInspectionRequest(Operation operation, String database, String t
     }
 
     private static void identifier(String value, String field) {
-        if (value == null || !value.matches("[A-Za-z_][A-Za-z0-9_$]{0,63}")) {
-            throw new IllegalArgumentException(field + "标识符不合法");
-        }
+        MysqlIdentifiers.requireValid(value, field);
     }
 }

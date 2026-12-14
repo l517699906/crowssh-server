@@ -52,7 +52,12 @@ public class SshLocalTunnelPort implements IDbTunnelPort {
         Target target = new Target(ownerId, sshConnectionId, ip, destinationPort);
         SharedForward entry = shared.get(target);
         if (entry != null && !sshSessionPort.isLocalForwardActive(entry.forward.leaseId())) {
-            throw new IllegalStateException("SSH 隧道租约已失效，请关闭旧工作台后重新打开");
+            if (entry.references <= 0) {
+                shared.remove(target, entry);
+                entry = null;
+            } else {
+                throw new IllegalStateException("SSH 隧道租约已失效，请关闭旧工作台后重新打开");
+            }
         }
         if (entry == null) {
             entry = new SharedForward(sshSessionPort.openLocalForward(sshConnectionId, ip, destinationPort));
@@ -80,7 +85,7 @@ public class SshLocalTunnelPort implements IDbTunnelPort {
             Target target = leases.remove(leaseId);
             if (target == null) return;
             SharedForward entry = shared.get(target);
-            if (--entry.references == 0) {
+            if (entry != null && --entry.references <= 0) {
                 shared.remove(target);
                 forwardId = entry.forward.leaseId();
             }

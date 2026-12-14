@@ -33,7 +33,7 @@ public class AiRuntimeController {
                     .data("TOOL_ROUND_TRIP_OK")
                     .build();
         } catch (Exception error) {
-            log.warn("客户端 AI 配置连接测试失败: {}", error.getMessage());
+            log.warn("客户端 AI 配置连接测试失败: exceptionType={}", error.getClass().getName());
             String failureMessage = error instanceof RuntimeChatModelService.ToolRoundTripException
                     && error.getMessage() != null
                     && !error.getMessage().isBlank()
@@ -60,10 +60,15 @@ public class AiRuntimeController {
                     .data(models)
                     .build();
         } catch (Exception error) {
-            log.warn("客户端 AI 模型列表查询失败: {}", error.getMessage());
+            log.warn("客户端 AI 模型列表查询失败: exceptionType={}", error.getClass().getName());
+            String safeMessage = error instanceof IllegalArgumentException
+                    && error.getMessage() != null
+                    && !error.getMessage().isBlank()
+                    ? error.getMessage()
+                    : "模型列表查询失败，请检查服务地址、协议和 API Key";
             return Response.<List<String>>builder()
                     .code("AI_MODEL_LIST_ERROR")
-                    .info(error.getMessage() == null ? "模型列表查询失败" : error.getMessage())
+                    .info(safeMessage)
                     .build();
         } finally {
             if (requestDTO != null) {

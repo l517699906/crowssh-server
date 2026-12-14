@@ -5,7 +5,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-import java.util.LinkedList;
+import java.util.List;
 
 /**
  * 会话级对话上下文（意图历史 + 任务态）
@@ -41,7 +41,7 @@ import java.util.LinkedList;
 public class ConversationContextVO {
 
     /** 最近 N 条意图历史（滑动窗口） */
-    private LinkedList<IntentHistoryEntryVO> recentIntents;
+    private List<IntentHistoryEntryVO> recentIntents;
 
     /** 对话轮次 */
     private int turnCount;

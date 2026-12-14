@@ -18,6 +18,12 @@ public class SqlExecutionPolicy {
             "COUNT", "SUM", "AVG", "MIN", "MAX", "ABS", "LOWER", "UPPER",
             "LENGTH", "COALESCE", "NULLIF", "ROUND", "CAST"
     );
+    private static final List<String> DANGEROUS_CONSOLE_FUNCTIONS = List.of(
+            "SLEEP", "BENCHMARK", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS",
+            "IS_FREE_LOCK", "IS_USED_LOCK", "LOAD_FILE", "SYSDATE",
+            "MASTER_POS_WAIT", "SOURCE_POS_WAIT", "WAIT_FOR_EXECUTED_GTID_SET",
+            "GTID_SUBSET", "GTID_SUBTRACT", "NAME_CONST", "EXTRACTVALUE", "UPDATEXML"
+    );
 
     private final DangerousSqlDetector dangerousSqlDetector;
 
@@ -50,12 +56,15 @@ public class SqlExecutionPolicy {
             reasons.add("语法或副作用不在一期支持范围");
             return deny("一期不支持该 SQL", risk.level(), reasons);
         }
-        for (String function : analysis.functions()) {
-            if (!SAFE_FUNCTIONS.contains(function.toUpperCase(Locale.ROOT))) {
-                return deny("语句包含未验证的函数", risk.level(), reasons);
-            }
-        }
         if (source == DbExecutionSourceEnum.AI) {
+            if (analysis.consoleIntrospection()) {
+                return deny("AI 请使用结构化诊断工具查询元数据或执行计划", risk.level(), reasons);
+            }
+            for (String function : analysis.functions()) {
+                if (!SAFE_FUNCTIONS.contains(function.toUpperCase(Locale.ROOT))) {
+                    return deny("语句包含未验证的函数", risk.level(), reasons);
+                }
+            }
             if (analysis.kind() == SqlStatementKind.SESSION
                     || analysis.kind() == SqlStatementKind.TRANSACTION) {
                 return deny("AI 不允许修改会话或事务状态", risk.level(), reasons);
@@ -97,6 +106,12 @@ public class SqlExecutionPolicy {
             return deny("AI 不支持该 SQL 类型", risk.level(), reasons);
         }
 
+        for (String function : analysis.functions()) {
+            String upper = function.toUpperCase(Locale.ROOT);
+            if (upper.startsWith("QUALIFIED.") || DANGEROUS_CONSOLE_FUNCTIONS.contains(upper)) {
+                return deny("语句包含存在副作用或未验证的函数", risk.level(), reasons);
+            }
+        }
         return allow(risk.level(), reasons);
     }
 

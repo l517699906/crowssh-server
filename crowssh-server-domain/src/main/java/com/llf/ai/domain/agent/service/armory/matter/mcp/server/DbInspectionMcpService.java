@@ -70,10 +70,14 @@ public class DbInspectionMcpService {
         DbResourceBinding binding = AgentExecutionBinding.requireDb();
         String callId = "call_" + UUID.randomUUID();
         long started = System.currentTimeMillis();
+        final DbExecutionEntity[] runningExecution = new DbExecutionEntity[1];
         try {
             var request = buildRequest.apply(binding);
-            var execution = metadata.inspectAi(binding, request, running -> ToolExecutionObserverRegistry.publish(
-                    binding.agentSessionId(), ToolExecutionEvent.running(callId, tool, arguments(running), started)));
+            var execution = metadata.inspectAi(binding, request, running -> {
+                runningExecution[0] = running;
+                ToolExecutionObserverRegistry.publish(
+                        binding.agentSessionId(), ToolExecutionEvent.running(callId, tool, arguments(running), started));
+            });
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("resourceKind", "DB_METADATA"); result.put("executionId", execution.getExecutionId());
             result.put("turnId", binding.turnId()); result.put("targetDatabase", execution.getTargetDatabase());
@@ -89,9 +93,15 @@ public class DbInspectionMcpService {
                     started, System.currentTimeMillis(), 0, null));
             return result;
         } catch (IllegalArgumentException | IllegalStateException failure) {
-            // 参数错误允许模型修正；失效轮次由领域入口持续拒绝，不能换工具恢复权限。
-            return Map.of("success", false, "resourceKind", "DB_METADATA", "turnId", binding.turnId(),
+            Map<String, Object> errorResult = Map.of("success", false, "resourceKind", "DB_METADATA", "turnId", binding.turnId(),
                     "reason", "诊断未执行：请检查参数、查询授权及当前数据库会话状态");
+            if (runningExecution[0] != null) {
+                ToolExecutionObserverRegistry.publish(binding.agentSessionId(), ToolExecutionEvent.completed(callId, tool,
+                        arguments(runningExecution[0]), errorResult, "error",
+                        started, System.currentTimeMillis(), 0, "诊断未执行"));
+            }
+            // 参数错误允许模型修正；失效轮次由领域入口持续拒绝，不能换工具恢复权限。
+            return errorResult;
         }
     }
 

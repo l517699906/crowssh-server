@@ -21,7 +21,7 @@ fi
 
 # Login to Aliyun Docker Registry
 echo "Logging into Aliyun Docker Registry..."
-docker login --username="${ALIYUN_USERNAME}" --password="${ALIYUN_PASSWORD}" $ALIYUN_REGISTRY
+printf '%s' "${ALIYUN_PASSWORD}" | docker login --username="${ALIYUN_USERNAME}" --password-stdin "$ALIYUN_REGISTRY"
 
 # Tag the Docker image
 echo "Tagging the Docker image..."

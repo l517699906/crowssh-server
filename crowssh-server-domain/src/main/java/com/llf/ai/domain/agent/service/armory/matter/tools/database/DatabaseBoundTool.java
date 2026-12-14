@@ -22,8 +22,21 @@ public final class DatabaseBoundTool extends BaseTool {
     @Override public Optional<FunctionDeclaration> declaration() { return delegate.declaration(); }
     @Override public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext context) {
         return Single.defer(() -> {
-            try (var ignored = AgentExecutionBinding.install(DatabaseInvocationBindings.resolve(context))) {
-                return delegate.runAsync(args, context);
+            var scope = AgentExecutionBinding.install(DatabaseInvocationBindings.resolve(context));
+            try {
+                return delegate.runAsync(args, context)
+                        .doFinally(() -> {
+                            try {
+                                scope.close();
+                            } catch (Exception ignored) {
+                            }
+                        });
+            } catch (Throwable failure) {
+                try {
+                    scope.close();
+                } catch (Exception ignored) {
+                }
+                return Single.error(failure);
             }
         });
     }

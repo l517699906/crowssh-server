@@ -1,5 +1,6 @@
 package com.llf.ai.domain.ssh.service;
 
+import com.llf.ai.domain.ssh.adapter.port.ISftpSessionPort;
 import com.llf.ai.domain.ssh.adapter.port.SftpFileEntity;
 import com.llf.ai.domain.ssh.service.sftp.SftpTextContentEntity;
 
@@ -15,6 +16,11 @@ public interface ISftpService {
     String resolvePath(String ownerId, String connectionId, String path);
 
     List<SftpFileEntity> list(String ownerId, String connectionId, String path);
+
+    default ISftpSessionPort.SftpListResult listDirectory(String ownerId, String connectionId, String path) {
+        String resolvedPath = resolvePath(ownerId, connectionId, path);
+        return new ISftpSessionPort.SftpListResult(resolvedPath, list(ownerId, connectionId, resolvedPath));
+    }
 
     void upload(String ownerId, String connectionId, String remotePath, String fileName,
                 long size, InputStream inputStream);

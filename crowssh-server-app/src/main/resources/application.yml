@@ -2,10 +2,21 @@ spring:
   config:
     name: ai-agent-scaffold-app
     import:
+      - classpath:agent/ssh-agent.yml
       - classpath:agent/db-agent.yml
   profiles:
     active: dev
+  task:
+    scheduling:
+      pool:
+        size: 3
   servlet:
     multipart:
       max-file-size: 1GB
       max-request-size: 1025MB
+
+ai:
+  agent:
+    milestone:
+      rules-file: ${MILESTONE_RULES_FILE:./config/milestone-rules.json}
+      reload-interval-ms: ${MILESTONE_RULES_RELOAD_INTERVAL_MS:2000}

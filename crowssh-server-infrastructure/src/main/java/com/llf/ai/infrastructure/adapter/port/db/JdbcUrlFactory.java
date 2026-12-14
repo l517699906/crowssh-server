@@ -29,8 +29,10 @@ public class JdbcUrlFactory {
         connection.validate();
         String identity = connection.getTlsServerName() == null ? connection.getHost() : connection.getTlsServerName();
         String host = formatHost(identity);
-        String url = "jdbc:mysql://" + host + ":" + actualPort
-                + (database == null || database.isBlank() ? "/" : "/" + database);
+        String encodedDb = (database == null || database.isBlank())
+                ? ""
+                : java.net.URLEncoder.encode(database, StandardCharsets.UTF_8).replace("+", "%20");
+        String url = "jdbc:mysql://" + host + ":" + actualPort + "/" + encodedDb;
         Properties properties = new Properties();
         properties.setProperty("user", connection.getUsername());
         if (connection.getPassword() != null) properties.setProperty("password", connection.getPassword());
@@ -65,8 +67,20 @@ public class JdbcUrlFactory {
             properties.setProperty("trustCertificateKeyStoreType", "PKCS12");
             properties.setProperty("trustCertificateKeyStorePassword", trustStorePassword(trustStore));
         }
-        String routeId = PinnedMysqlSocketFactory.register(actualHost, actualPort,
-                connection.getUserId(), quota, kind);
+        String routeId;
+        try {
+            routeId = PinnedMysqlSocketFactory.register(actualHost, actualPort,
+                    connection.getUserId(), quota, kind);
+        } catch (RuntimeException e) {
+            if (trustStore != null) {
+                try {
+                    Files.deleteIfExists(trustStore);
+                } catch (IOException ignored) {
+                    // best-effort cleanup of temp CA keystore
+                }
+            }
+            throw e;
+        }
         properties.setProperty(PinnedMysqlSocketFactory.ROUTE_PROPERTY, routeId);
         return new ConnectionSpec(url, properties, trustStore);
     }

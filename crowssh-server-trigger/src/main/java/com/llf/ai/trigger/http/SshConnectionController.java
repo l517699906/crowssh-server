@@ -257,7 +257,7 @@ public class SshConnectionController {
             log.error("测试SSH连接异常 host={}:{}", requestDTO.getHost(), requestDTO.getPort(), e);
             return Response.<SshHostKeyStatusDTO>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("连接测试失败: " + e.getMessage())
+                    .info("连接测试失败，请检查主机地址、端口和网络连通性")
                     .build();
         }
     }
@@ -311,7 +311,7 @@ public class SshConnectionController {
             log.error("建立SSH连接失败 connectionId={}", connectionId, e);
             return Response.<SshHostKeyStatusDTO>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("连接失败: " + e.getMessage())
+                    .info("连接失败，请检查主机地址、端口和认证信息")
                     .build();
         }
     }
@@ -327,11 +327,16 @@ public class SshConnectionController {
                     .code(ResponseCode.SUCCESS.getCode())
                     .info("已断开连接")
                     .build();
+        } catch (IllegalArgumentException e) {
+            return Response.<Void>builder()
+                    .code(ResponseCode.ILLEGAL_PARAMETER.getCode())
+                    .info(e.getMessage())
+                    .build();
         } catch (Exception e) {
             log.error("断开SSH连接失败 connectionId={}", connectionId, e);
             return Response.<Void>builder()
                     .code(ResponseCode.UN_ERROR.getCode())
-                    .info("断开连接失败: " + e.getMessage())
+                    .info("断开连接失败，请稍后重试")
                     .build();
         }
     }

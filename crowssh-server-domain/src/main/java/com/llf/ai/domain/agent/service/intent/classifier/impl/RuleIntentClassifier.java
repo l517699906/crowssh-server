@@ -95,6 +95,18 @@ public class RuleIntentClassifier implements IIntentClassifier {
                             "(?:grep|find|locate|ps|ls)(?: |$)"))
     );
 
+    private static final List<CompiledRule> COMPILED_RULES = RULES.stream()
+            .map(r -> new CompiledRule(
+                    r.getIntent(),
+                    r.getKeywords(),
+                    r.getPatterns().stream()
+                            .map(p -> Pattern.compile(p, Pattern.CASE_INSENSITIVE | Pattern.DOTALL))
+                            .toList()))
+            .toList();
+
+    private record CompiledRule(IntentTypeEnumVO intent, List<String> keywords, List<Pattern> patterns) {
+    }
+
     /**
      * 当有 ≥2 个意图达到该置信度时，判定为复合指令
      */
@@ -135,30 +147,30 @@ public class RuleIntentClassifier implements IIntentClassifier {
         // 计算每个意图的得分
         List<Map.Entry<IntentTypeEnumVO, Double>> scored = new ArrayList<>();
         Map<IntentTypeEnumVO, Map<String, String>> intentEntities = new HashMap<>();
-        for (IntentRuleVO rule : RULES) {
+        for (CompiledRule rule : COMPILED_RULES) {
             double score = 0.0;
 
-            long hits = rule.getKeywords().stream()
+            long hits = rule.keywords().stream()
                     .filter(lowerMsg::contains).count();
             if (hits > 0) {
                 score += Math.min(0.7, 0.5 + (hits - 1) * 0.1);
             }
 
-            boolean patternHit = rule.getPatterns().stream()
-                    .anyMatch(p -> Pattern.matches(".*" + p + ".*", message));
+            boolean patternHit = rule.patterns().stream()
+                    .anyMatch(p -> p.matcher(message).find());
             if (patternHit) score += 0.2;
 
             if (context != null && context.getRecentIntents() != null) {
                 if (context.getRecentIntents().stream()
-                        .anyMatch(h -> h.getIntent() == rule.getIntent())) {
+                        .anyMatch(h -> h.getIntent() == rule.intent())) {
                     score += 0.1;
                 }
             }
 
             score = Math.min(1.0, score);
             if (score > 0) {
-                scored.add(Map.entry(rule.getIntent(), score));
-                intentEntities.put(rule.getIntent(), extractEntities(message, rule.getIntent()));
+                scored.add(Map.entry(rule.intent(), score));
+                intentEntities.put(rule.intent(), extractEntities(message, rule.intent()));
             }
         }
 

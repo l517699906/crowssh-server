@@ -20,11 +20,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -33,7 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Component
 public class TerminalWebSocketHandler extends TextWebSocketHandler implements SubProtocolCapable {
 
-    static final long OUTPUT_POLL_MILLIS = 15L;
+    static final long MAINTENANCE_INTERVAL_MILLIS = 5_000L;
     static final long HEARTBEAT_MILLIS = 15_000L;
     static final long DISCONNECTED_RETENTION_MILLIS = 60_000L;
     static final int MAX_REPLAY_FRAMES = 256;
@@ -48,14 +50,16 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
 
     private final ISshTerminalService terminalService;
     private final ObjectMapper objectMapper;
-    private final ScheduledExecutorService scheduler;
+    private final ScheduledExecutorService maintenanceScheduler;
+    private final ExecutorService outputDispatcher;
     private final Map<String, ChannelState> channels = new ConcurrentHashMap<>();
     private final Map<String, SocketBinding> sockets = new ConcurrentHashMap<>();
 
     public TerminalWebSocketHandler(ISshTerminalService terminalService, ObjectMapper objectMapper) {
         this.terminalService = terminalService;
         this.objectMapper = objectMapper;
-        this.scheduler = Executors.newScheduledThreadPool(4, new TerminalThreadFactory());
+        this.maintenanceScheduler = Executors.newScheduledThreadPool(2, new TerminalThreadFactory("terminal-ws-maint-"));
+        this.outputDispatcher = Executors.newCachedThreadPool(new TerminalThreadFactory("terminal-ws-push-"));
     }
 
     @Override
@@ -76,14 +80,23 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
 
         WebSocketSession decorated = new ConcurrentWebSocketSessionDecorator(
                 session, 10_000, MAX_REPLAY_CHARS * 2);
-        ChannelState state = channels.compute(grant.sessionId(), (sessionId, existing) -> {
-            if (existing != null && existing.ownerId.equals(grant.ownerId())) {
-                return existing;
+        ChannelState state;
+        while (true) {
+            ChannelState candidate = channels.compute(grant.sessionId(), (sessionId, existing) -> {
+                if (existing != null && !existing.isClosed()) {
+                    if (existing.ownerId.equals(grant.ownerId())) {
+                        return existing;
+                    }
+                    existing.shutdown();
+                }
+                return new ChannelState(grant.ownerId(), grant.sessionId());
+            });
+            if (candidate.attach(decorated, grant.resumeAfter())) {
+                state = candidate;
+                break;
             }
-            return new ChannelState(grant.ownerId(), grant.sessionId());
-        });
+        }
         sockets.put(session.getId(), new SocketBinding(state, decorated));
-        state.attach(decorated, grant.resumeAfter());
         DIAGNOSTIC.info("event=ws_connected sessionId={} socketId={} resumeAfter={}",
                 grant.sessionId(), session.getId(), grant.resumeAfter());
     }
@@ -133,7 +146,6 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
             return;
         }
         terminalService.writeTerminal(state.ownerId, state.sessionId, data);
-        state.send(Map.of("type", "input_ack", "clientSeq", clientSeq));
     }
 
     private void handleResize(ChannelState state, JsonNode frame) {
@@ -173,66 +185,107 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
     @PreDestroy
     void shutdown() {
         channels.values().forEach(ChannelState::shutdown);
-        scheduler.shutdownNow();
+        maintenanceScheduler.shutdownNow();
+        outputDispatcher.shutdownNow();
     }
 
     private final class ChannelState {
         private final String ownerId;
         private final String sessionId;
         private final ArrayDeque<OutputFrame> replay = new ArrayDeque<>();
+        private final AtomicBoolean outputPending = new AtomicBoolean();
+        private final AtomicBoolean pumpScheduled = new AtomicBoolean();
+        private final Runnable outputListener = this::scheduleOutputPush;
         private WebSocketSession socket;
-        private ScheduledFuture<?> pumpTask;
+        private ScheduledFuture<?> maintenanceTask;
         private long nextServerSeq;
         private long lastClientSeq = -1L;
-        private long lastSendAt = System.currentTimeMillis();
+        private volatile long lastSendAt = System.currentTimeMillis();
         private long detachedAt;
         private int replayChars;
         private int consecutiveReadErrors;
+        private boolean listenerRegistered;
+        private volatile boolean closed;
 
         private ChannelState(String ownerId, String sessionId) {
             this.ownerId = ownerId;
             this.sessionId = sessionId;
         }
 
-        synchronized void attach(WebSocketSession nextSocket, long resumeAfter) {
-            if (socket != null && socket.isOpen()) {
-                closeQuietly(socket, REPLACED);
+        boolean isClosed() {
+            return closed;
+        }
+
+        boolean attach(WebSocketSession nextSocket, long resumeAfter) {
+            WebSocketSession previousToClose = null;
+            List<Map<String, ?>> initialPayloads = new ArrayList<>();
+            boolean shouldRegisterListener;
+            synchronized (this) {
+                if (closed) {
+                    return false;
+                }
+                if (socket != null && socket.isOpen()) {
+                    previousToClose = socket;
+                }
+                socket = nextSocket;
+                detachedAt = 0L;
+                boolean replayTruncated = !replay.isEmpty()
+                        && resumeAfter < replay.peekFirst().sequence() - 1L;
+                initialPayloads.add(Map.of(
+                        "type", "ready",
+                        "sessionId", sessionId,
+                        "serverSeq", nextServerSeq,
+                        "replayTruncated", replayTruncated));
+                for (OutputFrame outputFrame : new ArrayList<>(replay)) {
+                    if (outputFrame.sequence() > resumeAfter) {
+                        initialPayloads.add(outputPayload(outputFrame));
+                    }
+                }
+                if (maintenanceTask == null || maintenanceTask.isDone()) {
+                    maintenanceTask = maintenanceScheduler.scheduleWithFixedDelay(
+                            this::maintain, MAINTENANCE_INTERVAL_MILLIS, MAINTENANCE_INTERVAL_MILLIS,
+                            TimeUnit.MILLISECONDS);
+                }
+                shouldRegisterListener = !listenerRegistered;
+                listenerRegistered = true;
             }
-            socket = nextSocket;
-            detachedAt = 0L;
-            boolean replayTruncated = !replay.isEmpty()
-                    && resumeAfter < replay.peekFirst().sequence() - 1L;
-            send(Map.of(
-                    "type", "ready",
-                    "sessionId", sessionId,
-                    "serverSeq", nextServerSeq,
-                    "replayTruncated", replayTruncated));
-            for (OutputFrame outputFrame : new ArrayList<>(replay)) {
-                if (outputFrame.sequence() > resumeAfter) {
-                    sendOutput(outputFrame);
+            if (previousToClose != null) {
+                closeQuietly(previousToClose, REPLACED);
+            }
+            for (Map<String, ?> payload : initialPayloads) {
+                deliver(nextSocket, payload);
+            }
+            if (shouldRegisterListener) {
+                try {
+                    terminalService.registerOutputListener(ownerId, sessionId, outputListener);
+                } catch (IllegalArgumentException exception) {
+                    scheduleOutputPush();
+                    return true;
                 }
             }
-            if (pumpTask == null || pumpTask.isDone()) {
-                pumpTask = scheduler.scheduleWithFixedDelay(
-                        this::pump, 0L, OUTPUT_POLL_MILLIS, TimeUnit.MILLISECONDS);
-            }
-        }
-
-        synchronized void detach(WebSocketSession candidate) {
-            if (socket != candidate) {
-                return;
-            }
-            socket = null;
-            detachedAt = System.currentTimeMillis();
-        }
-
-        synchronized boolean acceptClientSequence(long sequence) {
-            if (sequence <= lastClientSeq) {
-                send(Map.of("type", "input_ack", "clientSeq", sequence));
-                return false;
-            }
-            lastClientSeq = sequence;
+            // 立即触发一次非阻塞读取，确保在注册监听器前已到达的输出立即可见。
+            scheduleOutputPush();
             return true;
+        }
+
+        void detach(WebSocketSession candidate) {
+            synchronized (this) {
+                if (socket != candidate) {
+                    return;
+                }
+                socket = null;
+                detachedAt = System.currentTimeMillis();
+            }
+        }
+
+        boolean acceptClientSequence(long sequence) {
+            synchronized (this) {
+                if (sequence <= lastClientSeq) {
+                    return false;
+                }
+                lastClientSeq = sequence;
+                return true;
+            }
         }
 
         synchronized void acknowledge(long sequence) {
@@ -244,11 +297,89 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
             }
         }
 
-        synchronized void pump() {
-            long now = System.currentTimeMillis();
-            if (socket == null && detachedAt > 0
-                    && now - detachedAt >= DISCONNECTED_RETENTION_MILLIS) {
+        private void scheduleOutputPush() {
+            if (closed) {
+                return;
+            }
+            outputPending.set(true);
+            if (pumpScheduled.compareAndSet(false, true)) {
+                try {
+                    outputDispatcher.execute(this::pumpLoop);
+                } catch (RuntimeException rejected) {
+                    pumpScheduled.set(false);
+                }
+            }
+        }
+
+        private void pumpLoop() {
+            try {
+                while (!closed && outputPending.getAndSet(false)) {
+                    drainOnce();
+                }
+            } finally {
+                pumpScheduled.set(false);
+                if (!closed && outputPending.get()) {
+                    scheduleOutputPush();
+                }
+            }
+        }
+
+        private void drainOnce() {
+            try {
+                String output = terminalService.readTerminal(ownerId, sessionId);
+                synchronized (this) {
+                    consecutiveReadErrors = 0;
+                }
+                if (output != null && !output.isEmpty()) {
+                    appendOutput(output);
+                }
+            } catch (IllegalArgumentException exception) {
+                send(Map.of("type", "terminal_closed", "message", exception.getMessage()));
+                WebSocketSession current = currentSocket();
+                closeQuietly(current, TERMINAL_CLOSED);
                 shutdown();
+                channels.remove(sessionId, this);
+                DIAGNOSTIC.warn("event=terminal_invalid sessionId={} message={}",
+                        sessionId, sanitize(exception.getMessage()));
+            } catch (RuntimeException exception) {
+                int errors;
+                WebSocketSession current;
+                synchronized (this) {
+                    consecutiveReadErrors++;
+                    errors = consecutiveReadErrors;
+                    current = socket;
+                }
+                DIAGNOSTIC.warn("event=terminal_read_error sessionId={} attempt={} errorType={} message={}",
+                        sessionId, errors, exception.getClass().getSimpleName(),
+                        sanitize(exception.getMessage()));
+                if (errors >= 3 && current != null) {
+                    send(Map.of("type", "error", "code", "READ_FAILED",
+                            "message", "终端输出读取异常"));
+                    closeQuietly(current, CloseStatus.SERVER_ERROR);
+                }
+            }
+        }
+
+        private void maintain() {
+            long now = System.currentTimeMillis();
+            boolean expired = false;
+            int unackedFrames = 0;
+            WebSocketSession pingTarget = null;
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                if (socket == null && detachedAt > 0
+                        && now - detachedAt >= DISCONNECTED_RETENTION_MILLIS) {
+                    expired = true;
+                    unackedFrames = replay.size();
+                } else if (socket != null && now - lastSendAt >= HEARTBEAT_MILLIS) {
+                    pingTarget = socket;
+                }
+            }
+            if (expired) {
+                shutdown();
+                channels.remove(sessionId, this);
                 try {
                     terminalService.closeTerminal(ownerId, sessionId);
                 } catch (RuntimeException exception) {
@@ -256,62 +387,60 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
                             sessionId, exception.getClass().getSimpleName(),
                             sanitize(exception.getMessage()));
                 }
-                channels.remove(sessionId, this);
                 DIAGNOSTIC.info("event=ws_retention_expired sessionId={} unackedFrames={}",
-                        sessionId, replay.size());
+                        sessionId, unackedFrames);
                 return;
             }
-            try {
-                String output = terminalService.readTerminal(ownerId, sessionId);
-                consecutiveReadErrors = 0;
-                if (output != null && !output.isEmpty()) {
-                    appendOutput(output);
-                } else if (socket != null && now - lastSendAt >= HEARTBEAT_MILLIS) {
-                    send(Map.of("type", "ping", "timestamp", now));
-                }
-            } catch (IllegalArgumentException exception) {
-                send(Map.of("type", "terminal_closed", "message", exception.getMessage()));
-                closeQuietly(socket, TERMINAL_CLOSED);
-                shutdown();
-                channels.remove(sessionId, this);
-                DIAGNOSTIC.warn("event=terminal_invalid sessionId={} message={}",
-                        sessionId, sanitize(exception.getMessage()));
-            } catch (RuntimeException exception) {
-                consecutiveReadErrors++;
-                DIAGNOSTIC.warn("event=terminal_read_error sessionId={} attempt={} errorType={} message={}",
-                        sessionId, consecutiveReadErrors, exception.getClass().getSimpleName(),
-                        sanitize(exception.getMessage()));
-                if (consecutiveReadErrors >= 3 && socket != null) {
-                    send(Map.of("type", "error", "code", "READ_FAILED",
-                            "message", "终端输出读取异常"));
-                    closeQuietly(socket, CloseStatus.SERVER_ERROR);
-                }
+            if (pingTarget != null) {
+                deliver(pingTarget, Map.of("type", "ping", "timestamp", now));
             }
         }
 
         private void appendOutput(String output) {
-            for (int offset = 0; offset < output.length(); offset += MAX_OUTPUT_CHUNK_CHARS) {
-                String chunk = output.substring(
-                        offset, Math.min(output.length(), offset + MAX_OUTPUT_CHUNK_CHARS));
-                OutputFrame frame = new OutputFrame(++nextServerSeq, chunk);
-                replay.addLast(frame);
-                replayChars += chunk.length();
-                while (replay.size() > MAX_REPLAY_FRAMES || replayChars > MAX_REPLAY_CHARS) {
-                    replayChars -= replay.removeFirst().data().length();
+            List<Map<String, ?>> payloads = new ArrayList<>();
+            WebSocketSession target;
+            synchronized (this) {
+                target = socket;
+                for (int offset = 0; offset < output.length(); ) {
+                    int end = Math.min(output.length(), offset + MAX_OUTPUT_CHUNK_CHARS);
+                    if (end < output.length() && end > offset + 1
+                            && Character.isHighSurrogate(output.charAt(end - 1))) {
+                        end--;
+                    }
+                    String chunk = output.substring(offset, end);
+                    offset = end;
+                    OutputFrame frame = new OutputFrame(++nextServerSeq, chunk);
+                    replay.addLast(frame);
+                    replayChars += chunk.length();
+                    while (replay.size() > MAX_REPLAY_FRAMES || replayChars > MAX_REPLAY_CHARS) {
+                        replayChars -= replay.removeFirst().data().length();
+                    }
+                    payloads.add(outputPayload(frame));
                 }
-                sendOutput(frame);
+            }
+            if (target != null) {
+                for (Map<String, ?> payload : payloads) {
+                    deliver(target, payload);
+                }
             }
         }
 
-        private void sendOutput(OutputFrame frame) {
-            send(Map.of(
+        private Map<String, ?> outputPayload(OutputFrame frame) {
+            return Map.of(
                     "type", "output",
                     "serverSeq", frame.sequence(),
-                    "data", frame.data()));
+                    "data", frame.data());
         }
 
-        synchronized void send(Map<String, ?> payload) {
-            WebSocketSession current = socket;
+        private synchronized WebSocketSession currentSocket() {
+            return socket;
+        }
+
+        void send(Map<String, ?> payload) {
+            deliver(currentSocket(), payload);
+        }
+
+        private void deliver(WebSocketSession current, Map<String, ?> payload) {
             if (current == null || !current.isOpen()) {
                 return;
             }
@@ -327,13 +456,29 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
             }
         }
 
-        synchronized void shutdown() {
-            if (pumpTask != null) {
-                pumpTask.cancel(false);
-                pumpTask = null;
+        void shutdown() {
+            WebSocketSession current;
+            boolean shouldUnregister;
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                if (maintenanceTask != null) {
+                    maintenanceTask.cancel(false);
+                    maintenanceTask = null;
+                }
+                current = socket;
+                socket = null;
+                shouldUnregister = listenerRegistered;
+                listenerRegistered = false;
             }
-            WebSocketSession current = socket;
-            socket = null;
+            try {
+                if (shouldUnregister) {
+                    terminalService.unregisterOutputListener(ownerId, sessionId, outputListener);
+                }
+            } catch (RuntimeException ignored) {
+            }
             if (current != null) {
                 closeQuietly(current, CloseStatus.GOING_AWAY);
             }
@@ -366,11 +511,15 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler implements Su
 
     private static final class TerminalThreadFactory implements ThreadFactory {
         private final AtomicInteger sequence = new AtomicInteger();
+        private final String prefix;
+
+        private TerminalThreadFactory(String prefix) {
+            this.prefix = prefix;
+        }
 
         @Override
         public Thread newThread(Runnable runnable) {
-            Thread thread = new Thread(runnable,
-                    "terminal-websocket-" + sequence.incrementAndGet());
+            Thread thread = new Thread(runnable, prefix + sequence.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         }

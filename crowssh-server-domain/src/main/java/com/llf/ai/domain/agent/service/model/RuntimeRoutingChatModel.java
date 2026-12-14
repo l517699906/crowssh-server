@@ -37,6 +37,7 @@ public class RuntimeRoutingChatModel implements ChatModel {
                 defaultModel,
                 () -> runtimeChatModelService.build(
                         RuntimeChatModelContext.config(),
+                        RuntimeChatModelContext.connection(),
                         inheritedToolCallbacks()
                 )
         );

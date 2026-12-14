@@ -23,7 +23,7 @@ services:
       - CROWSSH_DEVICE_REGISTRATION_INVITE_CODE=${CROWSSH_DEVICE_REGISTRATION_INVITE_CODE:-}
       - CROWSSH_SSH_ALLOWED_PRIVATE_HOSTS=${CROWSSH_SSH_ALLOWED_PRIVATE_HOSTS:-}
     volumes:
-      - ./log:/data/log
+      - ./log:/app/data/log
     logging:
       driver: "json-file"
       options:
