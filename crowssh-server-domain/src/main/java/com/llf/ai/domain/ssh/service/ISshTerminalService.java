@@ -106,4 +106,10 @@ public interface ISshTerminalService {
     default void unregisterOutputListener(String ownerId, String sessionId, Runnable onOutput) {
     }
 
+    /**
+     * 同步本地交互终端的当前工作目录（供后续 AI exec 命令沿用）。
+     */
+    default void updateWorkingDirectory(String ownerId, String sessionId, String workingDirectory) {
+    }
+
 }

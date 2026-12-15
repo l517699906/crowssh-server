@@ -121,7 +121,7 @@ public class TerminalSessionPort implements ITerminalSessionPort {
             outputBuffers.put(sessionId, new StringBuilder());
             lifecycleMonitors.put(sessionId, monitor);
             workingDirectoryTrackers.put(sessionId, new TerminalWorkingDirectoryTracker(
-                    oscHost, workingDirectory -> updateWorkingDirectory(sessionId, workingDirectory)));
+                    oscHost, workingDirectory -> recordTrackedWorkingDirectory(sessionId, workingDirectory)));
             // 启动输出读取线程，持续读取 shell 输出到缓冲区
             startOutputReader(sessionId, in);
 
@@ -645,12 +645,39 @@ public class TerminalSessionPort implements ITerminalSessionPort {
         }
     }
 
-    private void updateWorkingDirectory(String sessionId, String workingDirectory) {
-        if (!Boolean.TRUE.equals(readerAlive.get(sessionId))) {
+    private void recordTrackedWorkingDirectory(String sessionId, String workingDirectory) {
+        if (!Boolean.TRUE.equals(readerAlive.get(sessionId)) || workingDirectory == null) {
             return;
         }
-        workingDirectories.put(sessionId, workingDirectory);
-        log.debug("终端工作目录已更新 sessionId={} cwd={}", sessionId, workingDirectory);
+        String normalized = workingDirectory.trim();
+        if (normalized.isEmpty()
+                || normalized.length() > 4096
+                || normalized.indexOf('\0') >= 0
+                || normalized.indexOf('\r') >= 0
+                || normalized.indexOf('\n') >= 0) {
+            return;
+        }
+        workingDirectories.put(sessionId, normalized);
+        log.debug("终端工作目录已更新 sessionId={} cwd={}", sessionId, normalized);
+    }
+
+    @Override
+    public void updateWorkingDirectory(String sessionId, String workingDirectory) {
+        if (workingDirectory == null) {
+            throw new IllegalArgumentException("工作目录不能为空");
+        }
+        String normalized = workingDirectory.trim();
+        if (normalized.isEmpty()
+                || normalized.length() > 4096
+                || !normalized.startsWith("/")
+                || normalized.indexOf('\0') >= 0
+                || normalized.indexOf('\r') >= 0
+                || normalized.indexOf('\n') >= 0) {
+            throw new IllegalArgumentException("工作目录格式无效");
+        }
+        ensureSessionOpen(sessionId);
+        workingDirectories.put(sessionId, normalized);
+        log.debug("已同步本地终端工作目录 sessionId={} cwd={}", sessionId, normalized);
     }
 
     private String commandInWorkingDirectory(String command, String workingDirectory) {

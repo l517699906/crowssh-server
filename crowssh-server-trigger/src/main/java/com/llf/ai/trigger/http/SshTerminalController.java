@@ -233,4 +233,36 @@ public class SshTerminalController {
         }
     }
 
+    @RequestMapping(value = "cwd", method = RequestMethod.POST)
+    public Response<Void> updateWorkingDirectory(
+            @RequestBody TerminalCwdRequestDTO requestDTO,
+            Principal principal
+    ) {
+        try {
+            if (requestDTO == null || requestDTO.getSessionId() == null || requestDTO.getSessionId().isBlank()) {
+                throw new IllegalArgumentException("终端会话ID不能为空");
+            }
+            sshTerminalDomainService.updateWorkingDirectory(
+                    principal.getName(), requestDTO.getSessionId(), requestDTO.getCwd());
+            return Response.<Void>builder()
+                    .code(ResponseCode.SUCCESS.getCode())
+                    .info(ResponseCode.SUCCESS.getInfo())
+                    .build();
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            log.warn("同步终端工作目录参数错误 sessionId={} error={}",
+                    requestDTO == null ? null : requestDTO.getSessionId(), e.getMessage());
+            return Response.<Void>builder()
+                    .code(ResponseCode.ILLEGAL_PARAMETER.getCode())
+                    .info(e.getMessage())
+                    .build();
+        } catch (Exception e) {
+            log.error("同步终端工作目录失败 sessionId={}",
+                    requestDTO == null ? null : requestDTO.getSessionId(), e);
+            return Response.<Void>builder()
+                    .code(ResponseCode.UN_ERROR.getCode())
+                    .info("同步工作目录失败，请稍后重试")
+                    .build();
+        }
+    }
+
 }

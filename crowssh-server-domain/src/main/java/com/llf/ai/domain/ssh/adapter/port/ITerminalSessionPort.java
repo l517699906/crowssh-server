@@ -105,4 +105,10 @@ public interface ITerminalSessionPort {
     default void unregisterOutputListener(String sessionId, Runnable onOutput) {
     }
 
+    /**
+     * 同步客户端本地终端上报的当前工作目录。
+     */
+    default void updateWorkingDirectory(String sessionId, String workingDirectory) {
+    }
+
 }

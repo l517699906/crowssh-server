@@ -257,6 +257,16 @@ public class SshTerminalService implements ISshTerminalService, ITerminalSession
         terminalSessionService.unregisterOutputListener(sessionId, onOutput);
     }
 
+    @Override
+    public void updateWorkingDirectory(String ownerId, String sessionId, String workingDirectory) {
+        TerminalSessionEntity entity = getActiveSession(ownerId, sessionId);
+        if (entity == null) {
+            throw new IllegalArgumentException("终端会话不存在或已关闭");
+        }
+        terminalSessionService.updateWorkingDirectory(sessionId, workingDirectory);
+        entity.touch(LocalDateTime.now(clock));
+    }
+
     private TerminalSessionEntity getActiveSession(String ownerId, String sessionId) {
         TerminalSessionEntity entity = sessionCache.get(sessionId);
         if (entity == null || !entity.isActive() || !Objects.equals(entity.getOwnerId(), ownerId)) {
